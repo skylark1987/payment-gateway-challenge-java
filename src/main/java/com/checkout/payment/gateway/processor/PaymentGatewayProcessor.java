@@ -1,0 +1,41 @@
+package com.checkout.payment.gateway.processor;
+
+import com.checkout.payment.gateway.client.BankClient;
+import com.checkout.payment.gateway.enums.PaymentStatus;
+import com.checkout.payment.gateway.mapper.PaymentRequestMapper;
+import com.checkout.payment.gateway.model.AuthorizationResult;
+import com.checkout.payment.gateway.model.BankPaymentRequest;
+import com.checkout.payment.gateway.model.BankPaymentResponse;
+import com.checkout.payment.gateway.model.PostPaymentRequest;
+import org.springframework.stereotype.Component;
+
+/**
+ * Owns the entire interaction with the acquiring bank: translates the merchant request, requests
+ * authorization and turns the bank's answer into an internal result (status plus authorization
+ * code). Metrics are cross-cutting and handled by PaymentMetricsAspect, so this class knows
+ * nothing about observability.
+ */
+@Component
+public class PaymentGatewayProcessor {
+
+  private final PaymentRequestMapper requestMapper;
+  private final BankClient bankClient;
+
+  public PaymentGatewayProcessor(
+      PaymentRequestMapper requestMapper,
+      BankClient bankClient) {
+    this.requestMapper = requestMapper;
+    this.bankClient = bankClient;
+  }
+
+  public AuthorizationResult authorizePayment(PostPaymentRequest request) {
+    BankPaymentRequest bankRequest = requestMapper.toBankRequest(request);
+    BankPaymentResponse bankResponse = requestAuthorization(bankRequest);
+    return new AuthorizationResult(
+        PaymentStatus.fromAuthorized(bankResponse.authorized()), bankResponse.authorizationCode());
+  }
+
+  private BankPaymentResponse requestAuthorization(BankPaymentRequest bankRequest) {
+    return bankClient.authorize(bankRequest);
+  }
+}

@@ -3,6 +3,7 @@ package com.checkout.payment.gateway.model;
 import com.checkout.payment.gateway.enums.PaymentStatus;
 import java.util.UUID;
 
+/** Public payment response: all fields are always present. */
 public class PostPaymentResponse {
   private UUID id;
   private PaymentStatus status;
