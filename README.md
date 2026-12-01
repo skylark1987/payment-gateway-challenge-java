@@ -27,18 +27,34 @@ Prerequisites: JDK 17. Docker is only needed if you want the gateway to talk to 
 
 ```bash
 ./gradlew test            # 71 tests; uses mocks, no Docker required
-docker compose up -d      # starts Mountebank (8080/2525) and Jaeger (16686/4317/4318)
+docker compose up -d      # starts Mountebank (8080), Jaeger (16686), Keycloak (8081)
 ./gradlew bootRun         # starts the gateway on port 8090
 ```
 
 On Windows use `gradlew.bat`. Swagger UI is at <http://localhost:8090/swagger-ui/index.html>. Jaeger UI is at <http://localhost:16686> — pick service `payment-gateway` to see the traces. If Jaeger is not running, the gateway still starts; span export failures are logged but do not affect payments.
 
-Payment endpoints require a valid OAuth2 bearer token; no custom claim is needed. Configure `spring.security.oauth2.resourceserver.jwt.jwk-set-uri` for your identity provider (the demo value points at a local Keycloak realm); health, metrics and Swagger stay public. A quick end-to-end check against the simulator:
+Payment endpoints require a valid OAuth2 bearer token; no custom claim is needed. `docker compose up -d` also starts a local Keycloak on port 8081 and auto-imports the `payment-gateway` realm (public client `payment-api`, user `testuser` / `password`) from [`keycloak/payment-gateway-realm.json`](keycloak/payment-gateway-realm.json). The gateway's `jwk-set-uri` already points at that realm. Fetch a token with the password grant:
+
+```bash
+TOKEN=$(curl -s -X POST http://localhost:8081/realms/payment-gateway/protocol/openid-connect/token \
+  -H 'Content-Type: application/x-www-form-urlencoded' \
+  -d 'client_id=payment-api' \
+  -d 'username=testuser' \
+  -d 'password=password' \
+  -d 'grant_type=password' | jq -r .access_token)
+echo "$TOKEN"
+```
+
+If `jq` is not installed (common on Windows), run the same `curl` without the pipe and copy the `access_token` value from the JSON output.
+
+In Postman, add an **Authorization → Bearer Token** header with this value, or configure OAuth 2.0 with Grant Type `Password Credentials`, Auth URL `http://localhost:8081/realms/payment-gateway/protocol/openid-connect/auth`, Token URL `http://localhost:8081/realms/payment-gateway/protocol/openid-connect/token`, Client ID `payment-api`, Username `testuser`, Password `password`. Health, metrics and Swagger stay public.
+
+A quick end-to-end check against the simulator:
 
 ```bash
 curl -i -X POST http://localhost:8090/payment \
   -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer <valid-jwt>' \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Idempotency-Key: order-123' \
   -d '{"card_number":"2222405343248877","expiry_month":4,"expiry_year":2030,"currency":"GBP","amount":1050,"cvv":"123"}'
 ```
@@ -218,7 +234,7 @@ MDC uses `ThreadLocal`; asynchronous dispatch would require explicit context pro
 ## 8. Assumptions and known trade-offs
 
 - The idempotency protocol and the reasoning behind reserve-first / in-progress `409` are recorded in [ADR 0001](docs/adr/0001-idempotency.md).
-- JWT validation needs `spring.security.oauth2.resourceserver.jwt.jwk-set-uri`; the demo value points at a local Keycloak realm that is not started by `docker compose`. Tests run with `payment.security.enabled=false` except `SecurityIntegrationTest`, which turns security on and mocks `JwtDecoder`.
+- JWT validation needs `spring.security.oauth2.resourceserver.jwt.jwk-set-uri`; the demo value points at the local Keycloak realm started by `docker compose`. Tests run with `payment.security.enabled=false` except `SecurityIntegrationTest`, which turns security on and mocks `JwtDecoder`. To skip authentication entirely while developing, run `./gradlew bootRun --args='--payment.security.enabled=false'`.
 - Authentication is only a gate: the gateway does not model tenants or per-caller ownership. Add tenant scoping in the service and repository if the product later needs it.
 - Supported currencies default to `EUR`, `GBP`, `USD` via `payment.supported-currencies` in `application.properties`; the assessment allows at most three, and startup validation enforces that.
 - A card is valid through the end of its expiry month; `04/2030` is accepted until `2030-04-30`. Amounts are minor units (`1050` = £10.50). The bank's `authorization_code` is stored in the internal `PaymentRecord` for reconciliation and support, but is not exposed because the required response contract does not include it.
