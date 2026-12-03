@@ -1,29 +1,77 @@
 # Payment Gateway Challenge (Java)
 
-An implementation of the Checkout.com engineering assessment: validate a merchant's card payment, ask the acquiring bank simulator to authorize it, store the terminal result in an internal payment record, and expose it for later retrieval. The core solution is deliberately small; the extra layers (metrics, tracing, filters, authentication) are interview material and are called out explicitly below.
+An implementation of the Checkout.com engineering assessment: validate a merchant's card payment, ask the acquiring bank simulator to authorize it, store the terminal result in an internal payment record, and expose it for later retrieval. The core solution is deliberately small; the extra layers (metrics, tracing, authentication) are interview material and are called out explicitly below.
 
-## 1. Challenge coverage
+Business metrics, OpenTelemetry tracing and OAuth2/JWT bearer-token authentication with client-role authorization go beyond the baseline. They are documented below; none changes the core payment payload when the token is valid.
 
-| Assessment requirement | Where it is implemented | Status |
-| --- | --- | --- |
-| JDK 17, Spring Boot skeleton, Gradle wrapper | `build.gradle`, `gradle/wrapper` | Done |
-| `POST /payment` accepts card number, expiry month/year, currency, amount (minor units), CVV | `PaymentGatewayController`, `PostPaymentRequest` | Done |
-| Validation: PAN 14-19 digits, month 1-12, future expiry, 3-letter ISO currency (max 3 codes), positive integer amount, CVV 3-4 digits | `validation/*Rule`, `PaymentRequestValidator`, `PaymentProperties` | Done; fail-fast on the first rule error, HTTP 400 `PAYMENT_REJECTED`, bank never called |
-| Authorized / Declined from the bank's answer | `PaymentGatewayProcessor`, `PaymentStatus.fromAuthorized`, `BankPaymentResponse` | Done; odd-ending cards authorize, even-ending cards decline |
-| Response contains id, status, last four digits, expiry, currency, amount; full PAN never returned | `PaymentResponseFactory`, `CardNumberMasker`, `PostPaymentResponse` | Done |
-| `GET /payment/{id}` retrieves a previously made payment | `PaymentGatewayService`, `PaymentsRepository` | Done; 200 with the same response shape, 404 for unknown ids |
-| In-memory repository is sufficient | `PaymentsRepository` | Done; a concrete `ConcurrentHashMap` class, no interface/impl split |
-| Bank simulator at `POST http://localhost:8080/payments`, wire format `card_number` / `expiry_date` / `currency` / `amount` / `cvv` | `PaymentRequestMapper`, `BankPaymentRequest`, `HttpBankClient` | Done; `expiry_date` is formatted `MM/YYYY` |
-| Simulator 400 / 503 behaviour | `HttpBankClient`, `CommonExceptionHandler` | Done; 400 → `BANK_REQUEST_INVALID` (400), 503 or connection failure → `BANK_UNAVAILABLE` (503) |
-| Automated tests, code compiles, simple and maintainable | 62 tests in 9 suites, `./gradlew test` | Done; all green without Docker |
-| OpenAPI / Swagger UI at `http://localhost:8090/swagger-ui/index.html` | `springdoc-openapi-starter-webmvc-ui`, `application.properties` | Done |
-| Do not modify `imposters/` or `.editorconfig` | unchanged from the template | Done |
+## 1. Architecture at a glance
 
-Three intentional additions go beyond the baseline: business metrics, OpenTelemetry tracing, and OAuth2/JWT bearer-token authentication with client-role authorization. All are documented below; none changes the core payment payload when the token is valid.
+Component boundaries and the cross-cutting concerns that wrap them:
+
+```mermaid
+flowchart TD
+    Client --> Security["Spring Security<br/>JWT verify + role check"]
+    Security --> Controller["PaymentGatewayController<br/>HTTP mapping only"]
+    Controller --> Service["PaymentGatewayService<br/>use-case orchestration"]
+    Service --> Validator["PaymentRequestValidator<br/>ordered small rules"]
+    Service --> Processor["PaymentGatewayProcessor<br/>bank interaction"]
+    Processor --> Mapper["PaymentRequestMapper<br/>DTO to wire format"]
+    Mapper --> HttpClient["HttpBankClient<br/>timeouts, 400/503 mapping"]
+    HttpClient -->|"POST /payments"| Bank["Bank simulator :8080"]
+    Service --> Repository["PaymentsRepository<br/>in-memory ConcurrentHashMap"]
+    Service --> Factory["PaymentResponseFactory<br/>masked public DTO"]
+    Factory --> Controller
+    Aspect["PaymentMetricsAspect<br/>outcome/error counters + span tags"] -.-> Service
+    Auto["Spring Boot auto<br/>http.server/client.requests, JVM, traces"] -.-> Security
+```
+
+A `POST /payment` request in detail, including the three terminal paths and where the custom counters fire:
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Security
+    participant Controller
+    participant Service
+    participant Validator
+    participant Processor
+    participant Bank as Bank simulator
+    participant Repository
+
+    Client->>Security: POST /payment + Bearer JWT
+    Security->>Security: verify JWT via JWK set, check payment_write
+    Security->>Controller: authenticated request
+    Controller->>Service: processPayment(request)
+    Service->>Validator: validate(request)
+    alt validation fails
+        Validator-->>Service: first rule error
+        Note over Service: count error by exception class
+        Service-->>Client: 400 PAYMENT_REJECTED (bank not called)
+    else validation passes
+        Validator-->>Service: ok
+        Service->>Processor: authorizePayment(request)
+        Processor->>Bank: POST /payments in snake_case JSON
+        alt bank answers 200
+            Bank-->>Processor: authorized true or false
+            Processor-->>Service: AuthorizationResult with status and auth code
+            Service->>Repository: save PaymentRecord
+            Note over Service: count terminal outcome by status
+            Service-->>Controller: PostPaymentResponse
+            Controller-->>Client: 200 with id, status and masked last four
+        else bank answers 400 or 503
+            Bank-->>Processor: error response
+            Processor-->>Service: BankException
+            Note over Service: count error by exception class
+            Service-->>Client: 400 BANK_REQUEST_INVALID / 503 BANK_UNAVAILABLE
+        end
+    end
+```
+
+`GET /payment/{id}` follows the same security chain and then a short path: controller → service → repository → response factory → 200, or `404 PAYMENT_NOT_FOUND` when the id is unknown.
 
 ## 2. Running it
 
-Prerequisites: JDK 17. Docker is only needed if you want the gateway to talk to the real bank simulator or to inspect traces locally.
+Prerequisites: JDK 17. Docker is only needed if you want the gateway to talk to the real bank simulator or to inspect traces locally. For a token-free local demo, run `./gradlew bootRun --args='--payment.security.enabled=false'`; tests use the same switch except `SecurityIntegrationTest`, which turns security on and mocks `JwtDecoder`.
 
 ```bash
 ./gradlew test            # 62 tests; uses mocks, no Docker required
@@ -61,6 +109,22 @@ curl -i -X POST http://localhost:8090/payment \
 ```
 
 Use the same `Authorization` header on `GET /payment/{id}`. Use a card ending in `1/3/5/7/9` for `Authorized`, `2/4/6/8` for `Declined`, and `0` for the simulator's `503`.
+
+### Container image
+
+`Dockerfile` is a two-stage build: Gradle produces the boot jar in a JDK image, and the runtime image contains only the JRE and that jar.
+
+```bash
+docker build -t payment-gateway .
+docker run --rm -p 8090:8090 \
+  --add-host=host.docker.internal:host-gateway \
+  -e BANK_SIMULATOR_BASE_URL=http://host.docker.internal:8080 \
+  -e SPRING_SECURITY_OAUTH2_RESOURCE_SERVER_JWT_JWK_SET_URI=http://host.docker.internal:8081/realms/payment-gateway/protocol/openid-connect/certs \
+  -e MANAGEMENT_OTLP_TRACING_ENDPOINT=http://host.docker.internal:4318/v1/traces \
+  payment-gateway
+```
+
+`--add-host` is only needed on Linux; Docker Desktop resolves `host.docker.internal` already. The defaults in `application.properties` point at `localhost`, which inside the container is the container itself, so each dependency URL must be overridden. Add `-e PAYMENT_SECURITY_ENABLED=false` for a token-free local demo. In a real deployment these services live on a shared network and the URLs point at their service names instead.
 
 ## 3. API contract
 
@@ -141,7 +205,7 @@ HTTP request
   -> CommonExceptionHandler + ErrorCode        (one error contract)
 
 Cross-cutting: PaymentMetricsAspect (AOP)
-  -> service package: outcome Counter, all-error Counter, rejected / notFound Counters, span tags
+  -> service package: outcome Counter, all-error Counter, span tags
   -> MeterRegistry (business counters only)
   -> Spring Boot auto: http.server.requests / http.client.requests (latency and volume)
   -> Tracer (Micrometer Tracing / OpenTelemetry bridge) adds payment.id / status / error tags
@@ -154,7 +218,7 @@ Design principles used in the interview walkthrough:
 - **SRP**: one reason to change per class — orchestration, validation, bank interaction, storage, error mapping and observability are separate.
 - **OCP**: add a validation rule by implementing `PaymentValidationRule` and registering a bean; new statuses and exception types are tag values, not new counter fields; new service classes are instrumented automatically.
 - **DIP / ports and adapters**: high-level code depends on interfaces where a real boundary exists (`BankClient`, `Clock`), all constructor-injected. Storage is a concrete in-memory class and Micrometer's `MeterRegistry` is used directly because the challenge allows a single metrics backend.
-- **KISS / YAGNI**: no resolver bean for a one-line status mapping, no unused derived APIs, no abstraction added for a hypothetical second acquirer or Luhn check. Template names such as `GetPaymentResponse`, `PostPaymentRequest` and `PaymentStatus.getName()` were preserved.
+- **KISS / YAGNI**: no resolver bean for a one-line status mapping, no unused derived APIs, no abstraction added for a hypothetical second acquirer or Luhn check. Template classes that ship with the challenge (`GetPaymentResponse`, `PostPaymentRequest`) are left in place; only genuinely dead code (`PaymentStatus.PROCESSING`, the redundant `ErrorCode.errorCode` field) was removed.
 - **Explicit over implicit**: typed `BankProperties` / `PaymentProperties` instead of string `@Value`s; currency normalization in one place; HTTP status chosen in the handler, not hidden in `ErrorCode`.
 
 ## 5. Security and data handling
@@ -188,8 +252,7 @@ Observability is split into three complementary signals, as it should be: **logs
 We only define counters the framework cannot infer:
 
 - `payment.gateway.outcome{status}` — terminal result counts (`Authorized`, `Declined`), counted in the service layer for `processPayment` only so GETs are not double-counted.
-- `payment.gateway.error{error}` — every service-layer exception, tagged with the exception class (`PaymentRejectedException`, `EventProcessingException`, `BankUnavailableException`, `BankRequestInvalidException`, and any unexpected exception).
-- `payment.gateway.rejected`, `payment.gateway.notfound` — business-specific subsets of the error counter, kept for convenient querying.
+- `payment.gateway.error{error}` — every service-layer exception, tagged with the exception class (`PaymentRejectedException`, `EventProcessingException`, `BankUnavailableException`, `BankRequestInvalidException`, and any unexpected exception). Filter by tag to isolate a business failure, e.g. validation rejection or unknown id.
 
 Spring Boot auto-instruments MVC and `RestTemplate`, so latency and request volume need no custom code:
 
@@ -216,18 +279,5 @@ MDC uses `ThreadLocal`; asynchronous dispatch would require explicit context pro
 - `PaymentGatewayProcessorTest`: request translation, authorization/decline mapping, authorization code propagation, failure propagation.
 - Rule and validator tests: all field boundaries, including fixed-clock expiry tests.
 - `PaymentGatewayServiceTest`: orchestration with mocked collaborators and record-to-response mapping on both endpoints.
-- `PaymentMetricsAspectTest`: service-layer outcome counter (creation only), all-error counter by exception type, rejected/not-found subsets, and span tags (`payment.id`, `payment.status`, `processor.error`, `payment.error`), asserted against a `SimpleMeterRegistry` without an AOP proxy.
+- `PaymentMetricsAspectTest`: service-layer outcome counter (creation only), all-error counter by exception type, and span tags (`payment.id`, `payment.status`, `processor.error`, `payment.error`), asserted against a `SimpleMeterRegistry` without an AOP proxy.
 - `SecurityIntegrationTest`: missing/invalid tokens return 401 before the bank call, `payment_write` is required to create a payment, `payment_read` to read one, and a token without the required role gets 403 without calling the bank.
-
-## 8. Assumptions and known trade-offs
-
-- JWT validation needs `spring.security.oauth2.resourceserver.jwt.jwk-set-uri`; the demo value points at the local Keycloak realm started by `docker compose`. Tests run with `payment.security.enabled=false` except `SecurityIntegrationTest`, which turns security on and mocks `JwtDecoder`. To skip authentication entirely while developing, run `./gradlew bootRun --args='--payment.security.enabled=false'`.
-- Authentication is only a gate: the gateway does not model tenants or per-caller ownership. Add tenant scoping in the service and repository if the product later needs it.
-- Supported currencies default to `EUR`, `GBP`, `USD` via `payment.supported-currencies` in `application.properties`; the assessment allows at most three, and startup validation enforces that.
-- Validation is fail-fast: each rule returns `Optional<String>` and `PaymentRequestValidator` returns the first error, matching the single-error HTTP response contract.
-- A card is valid through the end of its expiry month; `04/2030` is accepted until `2030-04-30`. Amounts are minor units (`1050` = £10.50) and must be JSON integers; `10.50` or `"1050"` return `400 MALFORMED_REQUEST` instead of being coerced. The bank's `authorization_code` is stored in the internal `PaymentRecord` for reconciliation and support, but is not exposed because the required response contract does not include it.
-- Storage is an in-memory `ConcurrentHashMap`, which the assessment explicitly permits. It is not durable and is per-process; a production implementation would use a database.
-- Tracing sampling is `1.0` locally so every request is visible in Jaeger. In production it should be much lower (or tail-based at the collector) to control storage cost; error spans can still be kept. A long-term setup would send OTLP to a central collector and backend (Tempo/Jaeger/Zipkin) rather than to a local container.
-- The challenge's terminal payment statuses remain `Authorized` and `Declined`; `PaymentStatus.PROCESSING` is unused.
-- `cardNumberLastFour` is an `int` inherited from the template, so a last-four value such as `0000` loses its leading zeros. This does not affect the sample cards used by the simulator.
-- The template's `GetPaymentResponse` is kept for compatibility but unused: `GET /payment/{id}` returns `PostPaymentResponse`, which has the same fields and keeps one response contract for both endpoints.

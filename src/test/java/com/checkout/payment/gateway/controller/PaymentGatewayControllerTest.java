@@ -77,7 +77,7 @@ class PaymentGatewayControllerTest {
     mvc.perform(get("/payment/" + UUID.randomUUID()))
         .andExpect(status().isNotFound())
         .andExpect(jsonPath("$.errorCode").value("PAYMENT_NOT_FOUND"))
-        .andExpect(jsonPath("$.message").value("Page not found"));
+        .andExpect(jsonPath("$.message").value("Payment not found"));
   }
 
   @Test

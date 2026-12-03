@@ -1,8 +1,6 @@
 package com.checkout.payment.gateway.observability;
 
 import com.checkout.payment.gateway.exception.BankException;
-import com.checkout.payment.gateway.exception.EventProcessingException;
-import com.checkout.payment.gateway.exception.PaymentRejectedException;
 import com.checkout.payment.gateway.model.PostPaymentResponse;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.tracing.Tracer;
@@ -23,8 +21,6 @@ public class PaymentMetricsAspect {
 
   static final String OUTCOME = "payment.gateway.outcome";
   static final String ERROR = "payment.gateway.error";
-  static final String REJECTED = "payment.gateway.rejected";
-  static final String NOT_FOUND = "payment.gateway.notfound";
   static final String STATUS_TAG = "status";
   static final String ERROR_TAG = "error";
   private static final String PROCESS_PAYMENT = "processPayment";
@@ -42,7 +38,7 @@ public class PaymentMetricsAspect {
 
   /**
    * One place for all business counters: the service sees every terminal result and every
-   * exception, so the processor layer needs no metrics advice of its own.
+   * exception, so no other layer needs its own metrics advice.
    */
   @Around("serviceMethods()")
   public Object recordServiceCall(ProceedingJoinPoint joinPoint) throws Throwable {
@@ -59,14 +55,6 @@ public class PaymentMetricsAspect {
         }
       }
       return result;
-    } catch (PaymentRejectedException ex) {
-      recordError(ex);
-      registry.counter(REJECTED).increment();
-      throw ex;
-    } catch (EventProcessingException ex) {
-      recordError(ex);
-      registry.counter(NOT_FOUND).increment();
-      throw ex;
     } catch (BankException ex) {
       tagCurrentSpan("processor.error", ex.getClass().getSimpleName());
       recordError(ex);

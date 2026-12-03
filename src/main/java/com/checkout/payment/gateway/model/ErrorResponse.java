@@ -13,7 +13,7 @@ public class ErrorResponse {
   }
 
   public ErrorResponse(ErrorCode errorCode, String message) {
-    this.errorCode = errorCode.errorCode();
+    this.errorCode = errorCode.name();
     this.message = message;
   }
 

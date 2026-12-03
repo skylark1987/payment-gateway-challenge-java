@@ -1,8 +1,8 @@
 package com.checkout.payment.gateway.enums;
 
 /**
- * Stable, machine-readable error codes exposed to API clients: an identifier plus a default
- * human-readable message.
+ * Stable, machine-readable error codes exposed to API clients: the enum {@code name()} is the
+ * code, paired with a default human-readable message.
  *
  * <p>The HTTP status is deliberately not part of this enum. A code describes <em>what happened</em>;
  * the status is a transport concern decided by {@code CommonExceptionHandler} at the web boundary.
@@ -14,26 +14,20 @@ package com.checkout.payment.gateway.enums;
  */
 public enum ErrorCode {
 
-  PAYMENT_REJECTED("PAYMENT_REJECTED", "Payment rejected"),
-  PAYMENT_NOT_FOUND("PAYMENT_NOT_FOUND", "Page not found"),
-  INVALID_PAYMENT_ID("INVALID_PAYMENT_ID", "Invalid payment id"),
-  MALFORMED_REQUEST("MALFORMED_REQUEST", "Malformed payment request"),
-  UNAUTHENTICATED("UNAUTHENTICATED", "Authentication required"),
-  FORBIDDEN("FORBIDDEN", "Insufficient role for this operation"),
-  BANK_UNAVAILABLE("BANK_UNAVAILABLE", "Payment could not be processed, please retry later"),
-  BANK_REQUEST_INVALID("BANK_REQUEST_INVALID", "Bank rejected the request"),
-  UNEXPECTED_ERROR("UNEXPECTED_ERROR", "Unexpected error");
+  PAYMENT_REJECTED("Payment rejected"),
+  PAYMENT_NOT_FOUND("Payment not found"),
+  INVALID_PAYMENT_ID("Invalid payment id"),
+  MALFORMED_REQUEST("Malformed payment request"),
+  UNAUTHENTICATED("Authentication required"),
+  FORBIDDEN("Insufficient role for this operation"),
+  BANK_UNAVAILABLE("Payment could not be processed, please retry later"),
+  BANK_REQUEST_INVALID("Bank rejected the request"),
+  UNEXPECTED_ERROR("Unexpected error");
 
-  private final String errorCode;
   private final String message;
 
-  ErrorCode(String errorCode, String message) {
-    this.errorCode = errorCode;
+  ErrorCode(String message) {
     this.message = message;
-  }
-
-  public String errorCode() {
-    return errorCode;
   }
 
   public String message() {

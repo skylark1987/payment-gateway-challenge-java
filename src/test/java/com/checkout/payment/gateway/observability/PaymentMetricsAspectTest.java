@@ -2,9 +2,7 @@ package com.checkout.payment.gateway.observability;
 
 import static com.checkout.payment.gateway.observability.PaymentMetricsAspect.ERROR;
 import static com.checkout.payment.gateway.observability.PaymentMetricsAspect.ERROR_TAG;
-import static com.checkout.payment.gateway.observability.PaymentMetricsAspect.NOT_FOUND;
 import static com.checkout.payment.gateway.observability.PaymentMetricsAspect.OUTCOME;
-import static com.checkout.payment.gateway.observability.PaymentMetricsAspect.REJECTED;
 import static com.checkout.payment.gateway.observability.PaymentMetricsAspect.STATUS_TAG;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -135,26 +133,24 @@ class PaymentMetricsAspectTest {
   }
 
   @Test
-  void recordsRejectedAndErrorWhenValidationFails() throws Throwable {
+  void recordsValidationFailureAsError() throws Throwable {
     PaymentRejectedException failure = new PaymentRejectedException("bad");
     when(joinPoint.proceed()).thenThrow(failure);
 
     assertThatThrownBy(() -> aspect.recordServiceCall(joinPoint)).isSameAs(failure);
 
-    assertThat(registry.get(REJECTED).counter().count()).isEqualTo(1);
     assertThat(registry.get(ERROR).tag(ERROR_TAG, "PaymentRejectedException")
         .counter().count()).isEqualTo(1);
     verify(span).tag("payment.error", "PaymentRejectedException");
   }
 
   @Test
-  void recordsNotFoundAndErrorWhenIdIsUnknown() throws Throwable {
+  void recordsUnknownIdAsError() throws Throwable {
     EventProcessingException failure = new EventProcessingException("Invalid ID");
     when(joinPoint.proceed()).thenThrow(failure);
 
     assertThatThrownBy(() -> aspect.recordServiceCall(joinPoint)).isSameAs(failure);
 
-    assertThat(registry.get(NOT_FOUND).counter().count()).isEqualTo(1);
     assertThat(registry.get(ERROR).tag(ERROR_TAG, "EventProcessingException")
         .counter().count()).isEqualTo(1);
     verify(span).tag("payment.error", "EventProcessingException");
