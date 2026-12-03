@@ -15,12 +15,10 @@ flowchart TD
     Controller --> Service["PaymentGatewayService<br/>use-case orchestration"]
     Service --> Validator["PaymentRequestValidator<br/>ordered small rules"]
     Service --> Processor["PaymentGatewayProcessor<br/>bank interaction"]
-    Processor --> Mapper["PaymentRequestMapper<br/>DTO to wire format"]
-    Mapper --> HttpClient["HttpBankClient<br/>timeouts, 400/503 mapping"]
+    Processor --> HttpClient["HttpBankClient<br/>timeouts, 400/503 mapping"]
     HttpClient -->|"POST /payments"| Bank["Bank simulator :8080"]
     Service --> Repository["PaymentsRepository<br/>in-memory ConcurrentHashMap"]
     Service --> Factory["PaymentResponseFactory<br/>masked public DTO"]
-    Factory --> Controller
     Aspect["PaymentMetricsAspect<br/>outcome/error counters + span tags"] -.-> Service
     Auto["Spring Boot auto<br/>http.server/client.requests, JVM, traces"] -.-> Security
 ```
