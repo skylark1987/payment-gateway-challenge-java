@@ -21,8 +21,23 @@
       }
     }
   ],
+  "roles": {
+    "client": {
+      "payment-api": [
+        {
+          "name": "payment_read",
+          "description": "Read payment status"
+        },
+        {
+          "name": "payment_write",
+          "description": "Create payments"
+        }
+      ]
+    }
+  },
   "users": [
     {
+
       "username": "testuser",
       "enabled": true,
       "emailVerified": true,
@@ -35,7 +50,28 @@
           "value": "password",
           "temporary": false
         }
-      ]
+      ],
+      "clientRoles": {
+        "payment-api": ["payment_read", "payment_write"]
+      }
+    },
+    {
+      "username": "readonlyuser",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Read",
+      "lastName": "Only",
+      "email": "readonly@example.com",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "password",
+          "temporary": false
+        }
+      ],
+      "clientRoles": {
+        "payment-api": ["payment_read"]
+      }
     }
   ]
 }

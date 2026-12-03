@@ -15,7 +15,7 @@ An implementation of the Checkout.com engineering assessment: validate a merchan
 | In-memory test double repository is sufficient | `InMemoryPaymentsRepository` | Done; storage sits behind the `PaymentsRepository` port |
 | Bank simulator at `POST http://localhost:8080/payments`, wire format `card_number` / `expiry_date` / `currency` / `amount` / `cvv` | `PaymentRequestMapper`, `BankPaymentRequest`, `HttpBankClient` | Done; `expiry_date` is formatted `MM/YYYY` |
 | Simulator 400 / 503 behaviour | `HttpBankClient`, `CommonExceptionHandler` | Done; 400 → `BANK_REQUEST_INVALID` (400), 503 or connection failure → `BANK_UNAVAILABLE` (503) |
-| Automated tests, code compiles, simple and maintainable | 71 tests in 10 suites, `./gradlew test` | Done; all green without Docker |
+| Automated tests, code compiles, simple and maintainable | 74 tests in 10 suites, `./gradlew test` | Done; all green without Docker |
 | OpenAPI / Swagger UI at `http://localhost:8090/swagger-ui/index.html` | `springdoc-openapi-starter-webmvc-ui`, `application.properties` | Done |
 | Do not modify `imposters/` or `.editorconfig` | unchanged from the template | Done |
 
@@ -26,14 +26,14 @@ Four intentional additions go beyond the baseline: an optional `Idempotency-Key`
 Prerequisites: JDK 17. Docker is only needed if you want the gateway to talk to the real bank simulator or to inspect traces locally.
 
 ```bash
-./gradlew test            # 71 tests; uses mocks, no Docker required
+./gradlew test            # 74 tests; uses mocks, no Docker required
 docker compose up -d      # starts Mountebank (8080), Jaeger (16686), Keycloak (8081)
 ./gradlew bootRun         # starts the gateway on port 8090
 ```
 
 On Windows use `gradlew.bat`. Swagger UI is at <http://localhost:8090/swagger-ui/index.html>. Jaeger UI is at <http://localhost:16686> — pick service `payment-gateway` to see the traces. If Jaeger is not running, the gateway still starts; span export failures are logged but do not affect payments.
 
-Payment endpoints require a valid OAuth2 bearer token; no custom claim is needed. `docker compose up -d` also starts a local Keycloak on port 8081 and auto-imports the `payment-gateway` realm (public client `payment-api`, user `testuser` / `password`) from [`keycloak/payment-gateway-realm.json`](keycloak/payment-gateway-realm.json). The gateway's `jwk-set-uri` already points at that realm. Fetch a token with the password grant:
+Payment endpoints require a valid OAuth2 bearer token with a Keycloak client role. `docker compose up -d` also starts a local Keycloak on port 8081 and auto-imports the `payment-gateway` realm (public client `payment-api`, user `testuser` / `password`, client roles `payment_read` and `payment_write`) from [`keycloak/payment-gateway-realm.json`](keycloak/payment-gateway-realm.json). The gateway's `jwk-set-uri` already points at that realm. Fetch a token with the password grant:
 
 ```bash
 TOKEN=$(curl -s -X POST http://localhost:8081/realms/payment-gateway/protocol/openid-connect/token \
@@ -46,6 +46,8 @@ echo "$TOKEN"
 ```
 
 If `jq` is not installed (common on Windows), run the same `curl` without the pipe and copy the `access_token` value from the JSON output.
+
+Two demo users are imported: `testuser` / `password` has both roles and can create and read payments; `readonlyuser` / `password` has only `payment_read`, so its POST requests get `403 FORBIDDEN` — useful for checking the authorization path.
 
 In Postman, add an **Authorization → Bearer Token** header with this value, or configure OAuth 2.0 with Grant Type `Password Credentials`, Auth URL `http://localhost:8081/realms/payment-gateway/protocol/openid-connect/auth`, Token URL `http://localhost:8081/realms/payment-gateway/protocol/openid-connect/token`, Client ID `payment-api`, Username `testuser`, Password `password`. Health, metrics and Swagger stay public.
 
@@ -65,9 +67,9 @@ Use the same `Authorization` header on `GET /payment/{id}`. Use a card ending in
 
 ### Authentication
 
-Every `/payment*` request must carry an OAuth2 bearer token. Spring Security's resource-server chain verifies the JWT signature and expiry against the configured JWK set before the controller runs. No custom claim is required and the application does not read the token: authentication is a single gate, not a source of business identity. Missing or invalid tokens get `401 UNAUTHENTICATED`, and both 401 and 403 use the same `{errorCode, message}` contract through a custom `AuthenticationEntryPoint` and `AccessDeniedHandler`.
+Every `/payment*` request must carry an OAuth2 bearer token. Spring Security's resource-server chain verifies the JWT signature and expiry against the configured JWK set before the controller runs. Authorization is by Keycloak client role: Spring's built-in `JwtAuthenticationConverter` is given a small lambda that reads `resource_access.payment-api.roles` into `ROLE_*` authorities. `POST /payment` requires `payment_write`; `GET /payment/**` requires `payment_read`. Roles are checked in the security chain only, never passed downstream as business identity. Missing or invalid tokens get `401 UNAUTHENTICATED`; a valid token without the required role gets `403 FORBIDDEN`. Both use the same `{errorCode, message}` contract through a custom `AuthenticationEntryPoint` and `AccessDeniedHandler`.
 
-Any authenticated caller can read any payment id; the id is the only lookup key. Idempotency keys are global. A `scope` claim is mapped to authorities by Spring's default converter but not enforced at the endpoint level; that is the natural next step for operation-level permissions.
+Any caller with `payment_read` can read any payment id; the id is the only lookup key, and idempotency keys are global. To grant roles to a different user, add `clientRoles` under that user in the realm JSON and re-import the realm (remove the Keycloak container, then `docker compose up -d keycloak`).
 
 ### `POST /payment`
 
@@ -220,7 +222,7 @@ MDC uses `ThreadLocal`; asynchronous dispatch would require explicit context pro
 
 ## 7. Tests
 
-`./gradlew test` runs **71 tests in 10 suites**, all passing, with no Docker dependency:
+`./gradlew test` runs **74 tests in 10 suites**, all passing, with no Docker dependency:
 
 - `PaymentGatewayControllerTest`: HTTP contract, wire format, error codes, bank 400/503 split, masked responses, authorization code stored internally but never exposed, idempotent replay/conflict/in-progress 409, and safe retry after failure.
 - `HttpBankClientTest` (`MockRestServiceServer`): exact bank request JSON and HTTP-to-exception mapping.
@@ -229,7 +231,7 @@ MDC uses `ThreadLocal`; asynchronous dispatch would require explicit context pro
 - `IdempotencyHandlerTest`: id allocation before action, key normalization, replay, conflict, 8-thread concurrency (one bank call, one id), and key release after failure.
 - `PaymentGatewayServiceTest`: orchestration with mocked collaborators, record-to-response mapping on both endpoints, and no duplicate authorization on replay.
 - `PaymentMetricsAspectTest`: processor success/failure/non-payment cases, service timing on success and exception paths, rejected/not-found counters, and span tags (`payment.id`, `payment.status`, `processor.error`, `payment.error`) — without an AOP proxy.
-- `SecurityIntegrationTest`: missing/invalid tokens return 401 before the bank call, a valid token reaches the controller, and any authenticated caller can read an existing payment id.
+- `SecurityIntegrationTest`: missing/invalid tokens return 401 before the bank call, `payment_write` is required to create a payment, `payment_read` to read one, and a token without the required role gets 403 without calling the bank.
 
 ## 8. Assumptions and known trade-offs
 

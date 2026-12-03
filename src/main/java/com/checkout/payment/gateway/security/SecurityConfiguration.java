@@ -5,30 +5,38 @@ import com.checkout.payment.gateway.model.ErrorResponse;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
-import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
 import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.access.AccessDeniedHandler;
 
 /**
- * OAuth2 resource-server security for the payment API. Any valid signed JWT is enough; the
- * application does not read claims or carry caller identity downstream. Contract tests run with
+ * OAuth2 resource-server security for the payment API. POST requires the Keycloak client role
+ * {@code payment_write}, GET requires {@code payment_read}; roles come from {@code resource_access}
+ * and are never carried downstream as business identity. Contract tests run with
  * {@code payment.security.enabled=false} so they do not need tokens.
  */
 @Configuration
 public class SecurityConfiguration {
 
   private static final Logger LOG = LoggerFactory.getLogger(SecurityConfiguration.class);
+  private static final String CLIENT_ID = "payment-api";
 
   @Bean
   SecurityFilterChain filterChain(
@@ -51,13 +59,33 @@ public class SecurityConfiguration {
     return http
         .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
         .authorizeHttpRequests(auth -> auth
-            .requestMatchers("/payment/**").authenticated()
+            .requestMatchers(HttpMethod.POST, "/payment").hasRole("payment_write")
+            .requestMatchers(HttpMethod.GET, "/payment/**").hasRole("payment_read")
             .anyRequest().permitAll())
         .oauth2ResourceServer(oauth -> oauth
             .authenticationEntryPoint(entryPoint)
             .accessDeniedHandler(deniedHandler)
-            .jwt(Customizer.withDefaults()))
+            .jwt(jwt -> jwt.jwtAuthenticationConverter(jwtAuthenticationConverter())))
         .build();
+  }
+
+  /** Reads Keycloak client roles from {@code resource_access} into Spring {@code ROLE_*} authorities. */
+  private JwtAuthenticationConverter jwtAuthenticationConverter() {
+    JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
+    converter.setJwtGrantedAuthoritiesConverter(jwt -> {
+      Map<String, Object> resourceAccess = jwt.getClaim("resource_access");
+      if (resourceAccess == null || !(resourceAccess.get(CLIENT_ID) instanceof Map<?, ?> client)) {
+        return List.of();
+      }
+      if (!(client.get("roles") instanceof Collection<?> roles)) {
+        return List.of();
+      }
+      return roles.stream()
+          .filter(String.class::isInstance)
+          .map(role -> (GrantedAuthority) new SimpleGrantedAuthority("ROLE_" + role))
+          .toList();
+    });
+    return converter;
   }
 
   private void writeError(HttpServletResponse response, ObjectMapper objectMapper,

@@ -19,6 +19,8 @@ import com.checkout.payment.gateway.model.BankPaymentRequest;
 import com.checkout.payment.gateway.model.BankPaymentResponse;
 import com.jayway.jsonpath.JsonPath;
 import java.time.Instant;
+import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -32,7 +34,7 @@ import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 
-/** End-to-end checks that a valid signed JWT is required before the controller runs. */
+/** End-to-end checks that a valid signed JWT with the right client role is required. */
 @SpringBootTest
 @AutoConfigureMockMvc
 @TestPropertySource(properties = "payment.security.enabled=true")
@@ -60,8 +62,19 @@ class SecurityIntegrationTest {
           .header("alg", "none")
           .issuedAt(Instant.now())
           .expiresAt(Instant.now().plusSeconds(3600))
+          .claim("resource_access", Map.of("payment-api", Map.of("roles", rolesFor(token))))
           .build();
     });
+    when(bankClient.authorize(any(BankPaymentRequest.class)))
+        .thenReturn(new BankPaymentResponse(true, "auth-code"));
+  }
+
+  private static List<String> rolesFor(String token) {
+    return switch (token) {
+      case "write-token" -> List.of("payment_write");
+      case "read-token" -> List.of("payment_read");
+      default -> List.of();
+    };
   }
 
   @Test
@@ -87,12 +100,9 @@ class SecurityIntegrationTest {
   }
 
   @Test
-  void validTokenAuthorizesPayment() throws Exception {
-    when(bankClient.authorize(any(BankPaymentRequest.class)))
-        .thenReturn(new BankPaymentResponse(true, "auth-code"));
-
+  void writeRoleAuthorizesPayment() throws Exception {
     mvc.perform(post("/payment")
-            .header("Authorization", "Bearer token-a")
+            .header("Authorization", "Bearer write-token")
             .contentType(MediaType.APPLICATION_JSON)
             .content(body()))
         .andExpect(status().isOk())
@@ -100,20 +110,57 @@ class SecurityIntegrationTest {
   }
 
   @Test
-  void anyAuthenticatedCallerCanReadThePayment() throws Exception {
-    when(bankClient.authorize(any(BankPaymentRequest.class)))
-        .thenReturn(new BankPaymentResponse(true, "auth-code"));
+  void missingRoleReturns403WithoutCallingBank() throws Exception {
+    mvc.perform(post("/payment")
+            .header("Authorization", "Bearer token-without-roles")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(body()))
+        .andExpect(status().isForbidden())
+        .andExpect(jsonPath("$.errorCode").value("FORBIDDEN"));
+
+    verify(bankClient, times(0)).authorize(any());
+  }
+
+  @Test
+  void readRoleCannotCreatePayment() throws Exception {
+    mvc.perform(post("/payment")
+            .header("Authorization", "Bearer read-token")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(body()))
+        .andExpect(status().isForbidden())
+        .andExpect(jsonPath("$.errorCode").value("FORBIDDEN"));
+
+    verify(bankClient, times(0)).authorize(any());
+  }
+
+  @Test
+  void readRoleCanReadPayment() throws Exception {
     String response = mvc.perform(post("/payment")
-            .header("Authorization", "Bearer token-a")
+            .header("Authorization", "Bearer write-token")
             .contentType(MediaType.APPLICATION_JSON)
             .content(body()))
         .andExpect(status().isOk())
         .andReturn().getResponse().getContentAsString();
     String id = JsonPath.read(response, "$.id");
 
-    mvc.perform(get("/payment/" + id).header("Authorization", "Bearer token-b"))
+    mvc.perform(get("/payment/" + id).header("Authorization", "Bearer read-token"))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.id").value(id));
+  }
+
+  @Test
+  void writeRoleCannotReadPayment() throws Exception {
+    String response = mvc.perform(post("/payment")
+            .header("Authorization", "Bearer write-token")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(body()))
+        .andExpect(status().isOk())
+        .andReturn().getResponse().getContentAsString();
+    String id = JsonPath.read(response, "$.id");
+
+    mvc.perform(get("/payment/" + id).header("Authorization", "Bearer write-token"))
+        .andExpect(status().isForbidden())
+        .andExpect(jsonPath("$.errorCode").value("FORBIDDEN"));
   }
 
   private static String body() {

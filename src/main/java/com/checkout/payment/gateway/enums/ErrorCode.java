@@ -24,7 +24,7 @@ public enum ErrorCode {
   IDEMPOTENCY_KEY_IN_PROGRESS("IDEMPOTENCY_KEY_IN_PROGRESS",
       "Payment with this Idempotency-Key is still being processed"),
   UNAUTHENTICATED("UNAUTHENTICATED", "Authentication required"),
-  FORBIDDEN("FORBIDDEN", "Merchant is not allowed to access this payment"),
+  FORBIDDEN("FORBIDDEN", "Insufficient role for this operation"),
   BANK_UNAVAILABLE("BANK_UNAVAILABLE", "Payment could not be processed, please retry later"),
   BANK_REQUEST_INVALID("BANK_REQUEST_INVALID", "Bank rejected the request"),
   UNEXPECTED_ERROR("UNEXPECTED_ERROR", "Unexpected error");
