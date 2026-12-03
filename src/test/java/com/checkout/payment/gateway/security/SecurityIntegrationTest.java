@@ -1,8 +1,6 @@
 package com.checkout.payment.gateway.security;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.hamcrest.Matchers.emptyString;
-import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.times;
@@ -10,7 +8,6 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -83,7 +80,6 @@ class SecurityIntegrationTest {
             .contentType(MediaType.APPLICATION_JSON)
             .content(body()))
         .andExpect(status().isUnauthorized())
-        .andExpect(header().string("X-Request-ID", not(emptyString())))
         .andExpect(jsonPath("$.errorCode").value("UNAUTHENTICATED"));
 
     verify(bankClient, times(0)).authorize(any());

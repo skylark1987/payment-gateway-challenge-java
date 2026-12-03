@@ -1,11 +1,14 @@
 package com.checkout.payment.gateway.observability;
 
+import static com.checkout.payment.gateway.observability.PaymentMetricsAspect.ERROR;
+import static com.checkout.payment.gateway.observability.PaymentMetricsAspect.ERROR_TAG;
+import static com.checkout.payment.gateway.observability.PaymentMetricsAspect.NOT_FOUND;
+import static com.checkout.payment.gateway.observability.PaymentMetricsAspect.OUTCOME;
+import static com.checkout.payment.gateway.observability.PaymentMetricsAspect.REJECTED;
+import static com.checkout.payment.gateway.observability.PaymentMetricsAspect.STATUS_TAG;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -14,11 +17,10 @@ import com.checkout.payment.gateway.exception.BankRequestInvalidException;
 import com.checkout.payment.gateway.exception.BankUnavailableException;
 import com.checkout.payment.gateway.exception.EventProcessingException;
 import com.checkout.payment.gateway.exception.PaymentRejectedException;
-import com.checkout.payment.gateway.model.AuthorizationResult;
 import com.checkout.payment.gateway.model.PostPaymentResponse;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.tracing.Span;
 import io.micrometer.tracing.Tracer;
-import java.time.Duration;
 import java.util.UUID;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.Signature;
@@ -33,8 +35,6 @@ import org.mockito.junit.jupiter.MockitoExtension;
 class PaymentMetricsAspectTest {
 
   @Mock
-  private PaymentMetrics metrics;
-  @Mock
   private ProceedingJoinPoint joinPoint;
   @Mock
   private Signature signature;
@@ -43,107 +43,120 @@ class PaymentMetricsAspectTest {
   @Mock
   private Span span;
 
+  private SimpleMeterRegistry registry;
   private PaymentMetricsAspect aspect;
 
   @BeforeEach
   void setUp() {
     lenient().when(tracer.currentSpan()).thenReturn(span);
-    aspect = new PaymentMetricsAspect(metrics, tracer);
+    lenient().when(joinPoint.getSignature()).thenReturn(signature);
+    lenient().when(signature.getName()).thenReturn("processPayment");
+    registry = new SimpleMeterRegistry();
+    aspect = new PaymentMetricsAspect(registry, tracer);
   }
 
   @Test
-  void recordsSuccessAndOutcomeWhenProcessorReturnsAuthorizationResult() throws Throwable {
-    AuthorizationResult authorization = new AuthorizationResult(PaymentStatus.AUTHORIZED, "code");
-    when(joinPoint.proceed()).thenReturn(authorization);
-
-    Object result = aspect.recordProcessorCall(joinPoint);
-
-    assertThat(result).isSameAs(authorization);
-    verify(metrics).recordProcessorCall(any(Duration.class));
-    verify(metrics).recordOutcome(PaymentStatus.AUTHORIZED);
-    verify(metrics, never()).recordProcessorError();
-    verify(span).tag("payment.status", "Authorized");
-  }
-
-  @Test
-  void recordsFailureAndRethrowsWhenBankIsUnavailable() throws Throwable {
-    BankUnavailableException failure = new BankUnavailableException("down");
-    when(joinPoint.proceed()).thenThrow(failure);
-
-    assertThatThrownBy(() -> aspect.recordProcessorCall(joinPoint)).isSameAs(failure);
-
-    verify(metrics).recordProcessorCall(any(Duration.class));
-    verify(metrics).recordProcessorError();
-    verify(metrics, never()).recordOutcome(any());
-    verify(span).tag("processor.error", "BankUnavailableException");
-  }
-
-  @Test
-  void recordsFailureAndRethrowsWhenBankRequestIsInvalid() throws Throwable {
-    BankRequestInvalidException failure = new BankRequestInvalidException("bad bank request");
-    when(joinPoint.proceed()).thenThrow(failure);
-
-    assertThatThrownBy(() -> aspect.recordProcessorCall(joinPoint)).isSameAs(failure);
-
-    verify(metrics).recordProcessorCall(any(Duration.class));
-    verify(metrics).recordProcessorError();
-    verify(metrics, never()).recordOutcome(any());
-    verify(span).tag("processor.error", "BankRequestInvalidException");
-  }
-
-  @Test
-  void recordsProcessorCallButNotOutcomeForNonPaymentResult() throws Throwable {
-    when(joinPoint.proceed()).thenReturn("other");
-
-    aspect.recordProcessorCall(joinPoint);
-
-    verify(metrics).recordProcessorCall(any(Duration.class));
-    verify(metrics, never()).recordProcessorError();
-    verify(metrics, never()).recordOutcome(any());
-  }
-
-  @Test
-  void recordsServiceTimeTaggedByMethodName() throws Throwable {
+  void recordsOutcomeOnlyForProcessPayment() throws Throwable {
     UUID id = UUID.randomUUID();
     PostPaymentResponse payment = new PostPaymentResponse();
     payment.setId(id);
     payment.setStatus(PaymentStatus.AUTHORIZED);
-    when(joinPoint.getSignature()).thenReturn(signature);
-    when(signature.getName()).thenReturn("processPayment");
     when(joinPoint.proceed()).thenReturn(payment);
 
-    Object result = aspect.recordServiceCall(joinPoint);
+    assertThat(aspect.recordServiceCall(joinPoint)).isSameAs(payment);
 
-    assertThat(result).isSameAs(payment);
-    verify(metrics).recordServiceCall(eq("processPayment"), any(Duration.class));
+    assertThat(registry.get(OUTCOME).tag(STATUS_TAG, "Authorized").counter().count()).isEqualTo(1);
+    assertThat(registry.find(ERROR).counter()).isNull();
     verify(span).tag("payment.id", id.toString());
     verify(span).tag("payment.status", "Authorized");
   }
 
   @Test
-  void recordsServiceTimeEvenWhenUseCaseThrows() throws Throwable {
-    IllegalStateException failure = new IllegalStateException("boom");
-    when(joinPoint.getSignature()).thenReturn(signature);
-    when(signature.getName()).thenReturn("processPayment");
+  void doesNotRecordOutcomeForGetPayment() throws Throwable {
+    PostPaymentResponse payment = new PostPaymentResponse();
+    payment.setId(UUID.randomUUID());
+    payment.setStatus(PaymentStatus.DECLINED);
+    when(signature.getName()).thenReturn("getPaymentById");
+    when(joinPoint.proceed()).thenReturn(payment);
+
+    aspect.recordServiceCall(joinPoint);
+
+    assertThat(registry.find(OUTCOME).counter()).isNull();
+    assertThat(registry.find(ERROR).counter()).isNull();
+  }
+
+  @Test
+  void ignoresResultsThatAreNotPayments() throws Throwable {
+    when(joinPoint.proceed()).thenReturn("other");
+
+    aspect.recordServiceCall(joinPoint);
+
+    assertThat(registry.find(OUTCOME).counter()).isNull();
+    assertThat(registry.find(ERROR).counter()).isNull();
+  }
+
+  @Test
+  void recordsEveryBankErrorByExceptionType() throws Throwable {
+    BankUnavailableException failure = new BankUnavailableException("down");
     when(joinPoint.proceed()).thenThrow(failure);
 
     assertThatThrownBy(() -> aspect.recordServiceCall(joinPoint)).isSameAs(failure);
 
-    verify(metrics).recordServiceCall(eq("processPayment"), any(Duration.class));
+    assertThat(registry.get(ERROR).tag(ERROR_TAG, "BankUnavailableException")
+        .counter().count()).isEqualTo(1);
+    assertThat(registry.find(OUTCOME).counter()).isNull();
+    verify(span).tag("processor.error", "BankUnavailableException");
+    verify(span).tag("payment.error", "BankUnavailableException");
+  }
+
+  @Test
+  void recordsInvalidBankRequestAsError() throws Throwable {
+    BankRequestInvalidException failure = new BankRequestInvalidException("bad bank request");
+    when(joinPoint.proceed()).thenThrow(failure);
+
+    assertThatThrownBy(() -> aspect.recordServiceCall(joinPoint)).isSameAs(failure);
+
+    assertThat(registry.get(ERROR).tag(ERROR_TAG, "BankRequestInvalidException")
+        .counter().count()).isEqualTo(1);
+    assertThat(registry.find(OUTCOME).counter()).isNull();
+    verify(span).tag("processor.error", "BankRequestInvalidException");
+  }
+
+  @Test
+  void recordsUnexpectedFailureAsError() throws Throwable {
+    IllegalStateException failure = new IllegalStateException("boom");
+    when(joinPoint.proceed()).thenThrow(failure);
+
+    assertThatThrownBy(() -> aspect.recordServiceCall(joinPoint)).isSameAs(failure);
+
+    assertThat(registry.get(ERROR).tag(ERROR_TAG, "IllegalStateException")
+        .counter().count()).isEqualTo(1);
     verify(span).tag("payment.error", "IllegalStateException");
   }
 
   @Test
-  void recordsRejectedFromException() {
-    aspect.recordRejected(new PaymentRejectedException("bad"));
+  void recordsRejectedAndErrorWhenValidationFails() throws Throwable {
+    PaymentRejectedException failure = new PaymentRejectedException("bad");
+    when(joinPoint.proceed()).thenThrow(failure);
 
-    verify(metrics).recordRejected();
+    assertThatThrownBy(() -> aspect.recordServiceCall(joinPoint)).isSameAs(failure);
+
+    assertThat(registry.get(REJECTED).counter().count()).isEqualTo(1);
+    assertThat(registry.get(ERROR).tag(ERROR_TAG, "PaymentRejectedException")
+        .counter().count()).isEqualTo(1);
+    verify(span).tag("payment.error", "PaymentRejectedException");
   }
 
   @Test
-  void recordsNotFoundFromException() {
-    aspect.recordNotFound(new EventProcessingException("Invalid ID"));
+  void recordsNotFoundAndErrorWhenIdIsUnknown() throws Throwable {
+    EventProcessingException failure = new EventProcessingException("Invalid ID");
+    when(joinPoint.proceed()).thenThrow(failure);
 
-    verify(metrics).recordNotFound();
+    assertThatThrownBy(() -> aspect.recordServiceCall(joinPoint)).isSameAs(failure);
+
+    assertThat(registry.get(NOT_FOUND).counter().count()).isEqualTo(1);
+    assertThat(registry.get(ERROR).tag(ERROR_TAG, "EventProcessingException")
+        .counter().count()).isEqualTo(1);
+    verify(span).tag("payment.error", "EventProcessingException");
   }
 }

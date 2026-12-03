@@ -7,6 +7,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.web.bind.annotation.ControllerAdvice;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
@@ -41,6 +42,11 @@ public class CommonExceptionHandler {
     return response(ErrorCode.BANK_REQUEST_INVALID, HttpStatus.BAD_REQUEST);
   }
 
+  @ExceptionHandler(AccessDeniedException.class)
+  public ResponseEntity<ErrorResponse> handleAccessDenied(AccessDeniedException ex) {
+    return response(ErrorCode.FORBIDDEN, HttpStatus.FORBIDDEN);
+  }
+
   @ExceptionHandler(MethodArgumentTypeMismatchException.class)
   public ResponseEntity<ErrorResponse> handleInvalidId(MethodArgumentTypeMismatchException ex) {
     return response(ErrorCode.INVALID_PAYMENT_ID, HttpStatus.BAD_REQUEST);
@@ -50,25 +56,6 @@ public class CommonExceptionHandler {
   public ResponseEntity<ErrorResponse> handleMalformedBody(HttpMessageNotReadableException ex) {
     LOG.debug("Malformed request body: {}", ex.getMessage());
     return response(ErrorCode.MALFORMED_REQUEST, HttpStatus.BAD_REQUEST);
-  }
-
-  @ExceptionHandler(InvalidIdempotencyKeyException.class)
-  public ResponseEntity<ErrorResponse> handleInvalidIdempotencyKey(
-      InvalidIdempotencyKeyException ex) {
-    return response(ErrorCode.INVALID_IDEMPOTENCY_KEY, HttpStatus.BAD_REQUEST);
-  }
-
-  @ExceptionHandler(IdempotencyConflictException.class)
-  public ResponseEntity<ErrorResponse> handleIdempotencyConflict(IdempotencyConflictException ex) {
-    LOG.debug("Idempotency conflict: {}", ex.getMessage());
-    return response(ErrorCode.IDEMPOTENCY_KEY_CONFLICT, HttpStatus.CONFLICT);
-  }
-
-  @ExceptionHandler(IdempotencyInProgressException.class)
-  public ResponseEntity<ErrorResponse> handleIdempotencyInProgress(
-      IdempotencyInProgressException ex) {
-    LOG.info("Payment still in progress: {}", ex.getMessage());
-    return response(ErrorCode.IDEMPOTENCY_KEY_IN_PROGRESS, HttpStatus.CONFLICT);
   }
 
   /** Last-resort handler: never expose stack traces or internal messages to the caller. */

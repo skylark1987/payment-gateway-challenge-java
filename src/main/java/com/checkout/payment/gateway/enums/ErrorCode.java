@@ -9,8 +9,8 @@ package com.checkout.payment.gateway.enums;
  * Keeping them separate means the same code can be reused in logs, metrics or async messages
  * without dragging an HTTP dependency along.
  *
- * <p>The prefix acts as the domain marker (for example {@code BANK_*}, {@code PAYMENT_*},
- * {@code IDEMPOTENCY_*}), so callers can group errors by source without a separate field.
+ * <p>The prefix acts as the domain marker (for example {@code BANK_*} or {@code PAYMENT_*}), so
+ * callers can group errors by source without a separate field.
  */
 public enum ErrorCode {
 
@@ -18,11 +18,6 @@ public enum ErrorCode {
   PAYMENT_NOT_FOUND("PAYMENT_NOT_FOUND", "Page not found"),
   INVALID_PAYMENT_ID("INVALID_PAYMENT_ID", "Invalid payment id"),
   MALFORMED_REQUEST("MALFORMED_REQUEST", "Malformed payment request"),
-  INVALID_IDEMPOTENCY_KEY("INVALID_IDEMPOTENCY_KEY", "Invalid Idempotency-Key header"),
-  IDEMPOTENCY_KEY_CONFLICT("IDEMPOTENCY_KEY_CONFLICT",
-      "Idempotency key reused with a different request"),
-  IDEMPOTENCY_KEY_IN_PROGRESS("IDEMPOTENCY_KEY_IN_PROGRESS",
-      "Payment with this Idempotency-Key is still being processed"),
   UNAUTHENTICATED("UNAUTHENTICATED", "Authentication required"),
   FORBIDDEN("FORBIDDEN", "Insufficient role for this operation"),
   BANK_UNAVAILABLE("BANK_UNAVAILABLE", "Payment could not be processed, please retry later"),

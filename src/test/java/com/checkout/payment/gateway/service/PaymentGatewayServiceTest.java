@@ -3,17 +3,13 @@ package com.checkout.payment.gateway.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.checkout.payment.gateway.enums.PaymentStatus;
 import com.checkout.payment.gateway.exception.EventProcessingException;
-import com.checkout.payment.gateway.exception.IdempotencyInProgressException;
 import com.checkout.payment.gateway.exception.PaymentRejectedException;
-import com.checkout.payment.gateway.idempotency.IdempotencyHandler;
 import com.checkout.payment.gateway.mapper.PaymentResponseFactory;
 import com.checkout.payment.gateway.model.AuthorizationResult;
 import com.checkout.payment.gateway.model.PaymentRecord;
@@ -22,13 +18,12 @@ import com.checkout.payment.gateway.model.PostPaymentResponse;
 import com.checkout.payment.gateway.processor.PaymentGatewayProcessor;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
 import com.checkout.payment.gateway.validation.PaymentRequestValidator;
-import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.function.Function;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -38,8 +33,6 @@ class PaymentGatewayServiceTest {
 
   @Mock
   private PaymentsRepository repository;
-  @Mock
-  private IdempotencyHandler idempotencyHandler;
   @Mock
   private PaymentRequestValidator validator;
   @Mock
@@ -51,56 +44,38 @@ class PaymentGatewayServiceTest {
 
   @BeforeEach
   void setUp() {
-    service = new PaymentGatewayService(
-        repository, idempotencyHandler, validator, processor, responseFactory);
+    service = new PaymentGatewayService(repository, validator, processor, responseFactory);
   }
 
   @Test
-  void processesPaymentThroughHandlerAction() {
+  void processesPaymentAndStoresInternalRecord() {
     PostPaymentRequest request = request();
-    UUID id = UUID.randomUUID();
-    PaymentRecord record = record(PaymentStatus.AUTHORIZED, id, "auth-code");
-    PostPaymentResponse response = response(PaymentStatus.AUTHORIZED, id);
-    runActionWhenHandlerExecutes(id);
-    when(validator.validate(request)).thenReturn(List.of());
+    PostPaymentResponse response = response(PaymentStatus.AUTHORIZED, UUID.randomUUID());
+    when(validator.validate(request)).thenReturn(Optional.empty());
     when(processor.authorizePayment(request))
         .thenReturn(new AuthorizationResult(PaymentStatus.AUTHORIZED, "auth-code"));
-    when(responseFactory.toResponse(record)).thenReturn(response);
+    when(responseFactory.toResponse(any(PaymentRecord.class))).thenReturn(response);
 
-    assertThat(service.processPayment(request, null)).isSameAs(response);
+    assertThat(service.processPayment(request)).isSameAs(response);
 
-    verify(idempotencyHandler).normalizeKey(null);
-    verify(idempotencyHandler).execute(isNull(), eq(request), any());
+    ArgumentCaptor<PaymentRecord> captor = ArgumentCaptor.forClass(PaymentRecord.class);
+    verify(repository).add(captor.capture());
+    assertThat(captor.getValue().status()).isEqualTo(PaymentStatus.AUTHORIZED);
+    assertThat(captor.getValue().authorizationCode()).isEqualTo("auth-code");
     verify(processor).authorizePayment(request);
-    verify(responseFactory).toResponse(record);
+    verify(responseFactory).toResponse(captor.getValue());
   }
 
   @Test
-  void replayedResponseSkipsValidationAndBank() {
+  void rejectsInvalidRequestWithoutCallingBank() {
     PostPaymentRequest request = request();
-    PaymentRecord replayed = record(PaymentStatus.AUTHORIZED, UUID.randomUUID(), "auth-code");
-    PostPaymentResponse response = response(PaymentStatus.AUTHORIZED, replayed.id());
-    when(idempotencyHandler.normalizeKey(" idem-1 ")).thenReturn("idem-1");
-    when(idempotencyHandler.execute(eq("idem-1"), eq(request), any()))
-        .thenReturn(replayed);
-    when(responseFactory.toResponse(replayed)).thenReturn(response);
-
-    assertThat(service.processPayment(request, " idem-1 ")).isSameAs(response);
-
-    verifyNoInteractions(validator, processor, repository);
-  }
-
-  @Test
-  void rejectsInvalidRequestInsideHandlerAction() {
-    PostPaymentRequest request = request();
-    runActionWhenHandlerExecutes(UUID.randomUUID());
     when(validator.validate(request))
-        .thenReturn(List.of("CVV must contain 3 or 4 numeric characters"));
+        .thenReturn(Optional.of("CVV must contain 3 or 4 numeric characters"));
 
-    assertThatThrownBy(() -> service.processPayment(request, null))
+    assertThatThrownBy(() -> service.processPayment(request))
         .isInstanceOf(PaymentRejectedException.class);
 
-    verifyNoInteractions(processor, responseFactory);
+    verifyNoInteractions(repository, processor, responseFactory);
   }
 
   @Test
@@ -118,29 +93,9 @@ class PaymentGatewayServiceTest {
   void throwsWhenPaymentIsNotFound() {
     UUID id = UUID.randomUUID();
     when(repository.get(id)).thenReturn(Optional.empty());
-    when(idempotencyHandler.isPending(id)).thenReturn(false);
 
     assertThatThrownBy(() -> service.getPaymentById(id))
         .isInstanceOf(EventProcessingException.class);
-  }
-
-  @Test
-  void reportsInProgressForReservedButUnfinishedPayment() {
-    UUID id = UUID.randomUUID();
-    when(repository.get(id)).thenReturn(Optional.empty());
-    when(idempotencyHandler.isPending(id)).thenReturn(true);
-
-    assertThatThrownBy(() -> service.getPaymentById(id))
-        .isInstanceOf(IdempotencyInProgressException.class)
-        .extracting("paymentId").isEqualTo(id);
-  }
-
-  @SuppressWarnings("unchecked")
-  private void runActionWhenHandlerExecutes(UUID id) {
-    when(idempotencyHandler.execute(any(), any(), any())).thenAnswer(invocation -> {
-      Function<UUID, PaymentRecord> action = invocation.getArgument(2);
-      return action.apply(id);
-    });
   }
 
   private PostPaymentRequest request() {
@@ -155,8 +110,7 @@ class PaymentGatewayServiceTest {
   }
 
   private PaymentRecord record(PaymentStatus status, UUID id, String authorizationCode) {
-    return new PaymentRecord(
-        id, status, authorizationCode, 8877, 4, 2030, "GBP", 100);
+    return new PaymentRecord(id, status, authorizationCode, 8877, 4, 2030, "GBP", 100);
   }
 
   private PostPaymentResponse response(PaymentStatus status, UUID id) {

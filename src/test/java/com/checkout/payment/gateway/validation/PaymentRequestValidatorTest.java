@@ -26,7 +26,7 @@ class PaymentRequestValidatorTest {
 
   @Test
   void whenRequestIsNullThenErrorIsReturned() {
-    assertThat(validator.validate(null)).containsExactly("Payment request is required");
+    assertThat(validator.validate(null)).contains("Payment request is required");
   }
 
   @Test
@@ -100,10 +100,9 @@ class PaymentRequestValidatorTest {
   }
 
   @Test
-  void collectsAllErrorsAtOnce() {
-    PostPaymentRequest request = new PostPaymentRequest();
-    List<String> errors = validator.validate(request);
-    assertThat(errors).hasSize(6);
+  void returnsFirstErrorForEmptyRequest() {
+    assertThat(validator.validate(new PostPaymentRequest()))
+        .contains("Card number must contain 14 to 19 numeric characters");
   }
 
   private PostPaymentRequest validRequest() {

@@ -1,17 +1,10 @@
 package com.checkout.payment.gateway.validation;
 
 import com.checkout.payment.gateway.model.PostPaymentRequest;
-import java.util.List;
+import java.util.Optional;
 
-/**
- * One validation concern. Implementations return all errors they detect for that concern, or an
- * empty list when the request is valid.
- *
- * <p>Adding a new rule (for example Luhn checksum or BIN allow-listing) only requires a new
- * implementation of this interface; no existing class needs to be modified. That is the Open/Closed
- * Principle applied to validation.
- */
+/** One validation concern. Returns its first error, or empty when the request is valid. */
 public interface PaymentValidationRule {
 
-  List<String> validate(PostPaymentRequest request);
+  Optional<String> validate(PostPaymentRequest request);
 }

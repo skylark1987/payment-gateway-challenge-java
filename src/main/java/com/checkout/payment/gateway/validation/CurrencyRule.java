@@ -4,6 +4,7 @@ import com.checkout.payment.gateway.configuration.PaymentProperties;
 import com.checkout.payment.gateway.model.PostPaymentRequest;
 import com.checkout.payment.gateway.util.CurrencyNormalizer;
 import java.util.List;
+import java.util.Optional;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
@@ -25,14 +26,14 @@ public class CurrencyRule implements PaymentValidationRule {
   }
 
   @Override
-  public List<String> validate(PostPaymentRequest request) {
+  public Optional<String> validate(PostPaymentRequest request) {
     String currency = request.getCurrency();
     if (currency == null || !currency.trim().matches("[A-Za-z]{3}")) {
-      return List.of(FORMAT_ERROR);
+      return Optional.of(FORMAT_ERROR);
     }
     if (!supported.contains(CurrencyNormalizer.normalize(currency))) {
-      return List.of(unsupportedError());
+      return Optional.of(unsupportedError());
     }
-    return List.of();
+    return Optional.empty();
   }
 }

@@ -1,7 +1,7 @@
 package com.checkout.payment.gateway.validation;
 
 import com.checkout.payment.gateway.model.PostPaymentRequest;
-import java.util.List;
+import java.util.Optional;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
@@ -13,7 +13,7 @@ public class AmountRule implements PaymentValidationRule {
   static final String ERROR = "Amount must be a positive integer in the minor currency unit";
 
   @Override
-  public List<String> validate(PostPaymentRequest request) {
-    return request.getAmount() > 0 ? List.of() : List.of(ERROR);
+  public Optional<String> validate(PostPaymentRequest request) {
+    return request.getAmount() > 0 ? Optional.empty() : Optional.of(ERROR);
   }
 }

@@ -3,8 +3,7 @@ package com.checkout.payment.gateway.validation;
 import com.checkout.payment.gateway.model.PostPaymentRequest;
 import java.time.Clock;
 import java.time.YearMonth;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Optional;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
@@ -24,27 +23,23 @@ public class ExpiryRule implements PaymentValidationRule {
   }
 
   @Override
-  public List<String> validate(PostPaymentRequest request) {
+  public Optional<String> validate(PostPaymentRequest request) {
     int month = request.getExpiryMonth();
     int year = request.getExpiryYear();
-    List<String> errors = new ArrayList<>();
 
+    // A malformed month/year cannot form a YearMonth; report the structural error first.
     if (month < 1 || month > 12) {
-      errors.add(MONTH_ERROR);
+      return Optional.of(MONTH_ERROR);
     }
     if (year <= 0) {
-      errors.add(YEAR_ERROR);
-    }
-    // A malformed month/year cannot form a YearMonth; report structural errors first.
-    if (!errors.isEmpty()) {
-      return errors;
+      return Optional.of(YEAR_ERROR);
     }
 
     YearMonth expiry = YearMonth.of(year, month);
     // A card is valid through the end of its expiry month, so "before this month" means expired.
     if (expiry.isBefore(YearMonth.now(clock))) {
-      errors.add(PAST_ERROR);
+      return Optional.of(PAST_ERROR);
     }
-    return errors;
+    return Optional.empty();
   }
 }

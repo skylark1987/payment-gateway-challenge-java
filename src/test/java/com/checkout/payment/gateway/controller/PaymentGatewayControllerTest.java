@@ -2,17 +2,14 @@ package com.checkout.payment.gateway.controller;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.emptyString;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -26,14 +23,12 @@ import com.checkout.payment.gateway.model.PaymentRecord;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
 import com.jayway.jsonpath.JsonPath;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -102,8 +97,6 @@ class PaymentGatewayControllerTest {
             .contentType(MediaType.APPLICATION_JSON)
             .content(body(VALID_CARD, 4, 2030, "gbp", 1050, "123")))
         .andExpect(status().isOk())
-        .andExpect(header().string("X-Request-ID", not(emptyString())))
-        .andExpect(header().string("Cache-Control", "no-store"))
         .andExpect(jsonPath("$.id").isNotEmpty())
         .andExpect(jsonPath("$.status").value("Authorized"))
         .andExpect(jsonPath("$.cardNumberLastFour").value(8877))
@@ -152,139 +145,6 @@ class PaymentGatewayControllerTest {
         .andExpect(jsonPath("$.status").value("Declined"));
   }
 
-  @Test
-  void sameIdempotencyKeyReplaysFirstResponse() throws Exception {
-    when(bankClient.authorize(any(BankPaymentRequest.class)))
-        .thenReturn(new BankPaymentResponse(true, "auth-code"));
-    String body = body(VALID_CARD, 4, 2030, "GBP", 1050, "123");
-
-    String first = mvc.perform(post("/payment")
-            .header("Idempotency-Key", "idem-replay")
-            .contentType(MediaType.APPLICATION_JSON)
-            .content(body))
-        .andExpect(status().isOk())
-        .andReturn().getResponse().getContentAsString();
-
-    String second = mvc.perform(post("/payment")
-            .header("Idempotency-Key", "idem-replay")
-            .contentType(MediaType.APPLICATION_JSON)
-            .content(body))
-        .andExpect(status().isOk())
-        .andReturn().getResponse().getContentAsString();
-
-    String firstId = JsonPath.read(first, "$.id");
-    String secondId = JsonPath.read(second, "$.id");
-    assertThat(secondId).isEqualTo(firstId);
-    verify(bankClient, times(1)).authorize(any(BankPaymentRequest.class));
-  }
-
-  @Test
-  void sameIdempotencyKeyWithDifferentBodyReturns409() throws Exception {
-    when(bankClient.authorize(any(BankPaymentRequest.class)))
-        .thenReturn(new BankPaymentResponse(true, "auth-code"));
-
-    mvc.perform(post("/payment")
-            .header("Idempotency-Key", "idem-conflict")
-            .contentType(MediaType.APPLICATION_JSON)
-            .content(body(VALID_CARD, 4, 2030, "GBP", 100, "123")))
-        .andExpect(status().isOk());
-
-    mvc.perform(post("/payment")
-            .header("Idempotency-Key", "idem-conflict")
-            .contentType(MediaType.APPLICATION_JSON)
-            .content(body(VALID_CARD, 4, 2030, "GBP", 200, "123")))
-        .andExpect(status().isConflict())
-        .andExpect(jsonPath("$.errorCode").value("IDEMPOTENCY_KEY_CONFLICT"));
-
-    verify(bankClient, times(1)).authorize(any(BankPaymentRequest.class));
-  }
-
-  @Test
-  void malformedIdempotencyKeyReturns400() throws Exception {
-    mvc.perform(post("/payment")
-            .header("Idempotency-Key", "bad key!")
-            .contentType(MediaType.APPLICATION_JSON)
-            .content(body(VALID_CARD, 4, 2030, "GBP", 100, "123")))
-        .andExpect(status().isBadRequest())
-        .andExpect(jsonPath("$.errorCode").value("INVALID_IDEMPOTENCY_KEY"));
-
-    verify(bankClient, never()).authorize(any(BankPaymentRequest.class));
-  }
-
-  @Test
-  void concurrentSameKeyGets409WhileFirstRequestIsProcessing() throws Exception {
-    CountDownLatch bankEntered = new CountDownLatch(1);
-    CountDownLatch releaseBank = new CountDownLatch(1);
-    when(bankClient.authorize(any(BankPaymentRequest.class))).thenAnswer(invocation -> {
-      bankEntered.countDown();
-      releaseBank.await(2, TimeUnit.SECONDS);
-      return new BankPaymentResponse(true, "auth-code");
-    });
-    String body = body(VALID_CARD, 4, 2030, "GBP", 100, "123");
-
-    CompletableFuture<String> first = CompletableFuture.supplyAsync(() -> {
-      try {
-        return mvc.perform(post("/payment")
-                .header("Idempotency-Key", "idem-409")
-                .contentType(MediaType.APPLICATION_JSON)
-                .content(body))
-            .andExpect(status().isOk())
-            .andReturn().getResponse().getContentAsString();
-      } catch (Exception ex) {
-        throw new IllegalStateException(ex);
-      }
-    });
-
-    assertThat(bankEntered.await(2, TimeUnit.SECONDS)).isTrue();
-    mvc.perform(post("/payment")
-            .header("Idempotency-Key", "idem-409")
-            .contentType(MediaType.APPLICATION_JSON)
-            .content(body))
-        .andExpect(status().isConflict())
-        .andExpect(jsonPath("$.errorCode").value("IDEMPOTENCY_KEY_IN_PROGRESS"))
-        .andExpect(jsonPath("$.statusUrl").doesNotExist());
-
-    releaseBank.countDown();
-    String firstBody = first.get(2, TimeUnit.SECONDS);
-    String retry = mvc.perform(post("/payment")
-            .header("Idempotency-Key", "idem-409")
-            .contentType(MediaType.APPLICATION_JSON)
-            .content(body))
-        .andExpect(status().isOk())
-        .andReturn().getResponse().getContentAsString();
-    String firstId = JsonPath.read(firstBody, "$.id");
-    String retryId = JsonPath.read(retry, "$.id");
-    assertThat(retryId).isEqualTo(firstId);
-    mvc.perform(get("/payment/" + firstId))
-        .andExpect(status().isOk())
-        .andExpect(jsonPath("$.status").value("Authorized"));
-    verify(bankClient, times(1)).authorize(any(BankPaymentRequest.class));
-  }
-
-  @Test
-  void bankFailureDoesNotPoisonIdempotencyKey() throws Exception {
-    when(bankClient.authorize(any(BankPaymentRequest.class)))
-        .thenThrow(new BankUnavailableException("down"))
-        .thenReturn(new BankPaymentResponse(true, "auth-code"));
-    String body = body(VALID_CARD, 4, 2030, "GBP", 100, "123");
-
-    mvc.perform(post("/payment")
-            .header("Idempotency-Key", "idem-retry")
-            .contentType(MediaType.APPLICATION_JSON)
-            .content(body))
-        .andExpect(status().isServiceUnavailable())
-        .andExpect(jsonPath("$.errorCode").value("BANK_UNAVAILABLE"));
-
-    mvc.perform(post("/payment")
-            .header("Idempotency-Key", "idem-retry")
-            .contentType(MediaType.APPLICATION_JSON)
-            .content(body))
-        .andExpect(status().isOk())
-        .andExpect(jsonPath("$.status").value("Authorized"));
-
-    verify(bankClient, times(2)).authorize(any(BankPaymentRequest.class));
-  }
-
   @ParameterizedTest
   @MethodSource("invalidBodies")
   void whenRequestIsInvalidThenPaymentIsRejectedWithoutCallingBank(String requestBody,
@@ -296,6 +156,29 @@ class PaymentGatewayControllerTest {
         .andExpect(jsonPath("$.errorCode").value("PAYMENT_REJECTED"))
         .andExpect(jsonPath("$.message", containsString(expectedError)))
         .andExpect(content().string(not(containsString(VALID_CARD))));
+
+    verify(bankClient, never()).authorize(any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"10.50", "\"1050\""})
+  void whenAmountIsNotAnIntegerThenMalformedRequestIsReturned(String amount) throws Exception {
+    String requestBody = """
+        {
+          "card_number": "%s",
+          "expiry_month": 4,
+          "expiry_year": 2030,
+          "currency": "GBP",
+          "amount": %s,
+          "cvv": "123"
+        }
+        """.formatted(VALID_CARD, amount);
+
+    mvc.perform(post("/payment")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(requestBody))
+        .andExpect(status().isBadRequest())
+        .andExpect(jsonPath("$.errorCode").value("MALFORMED_REQUEST"));
 
     verify(bankClient, never()).authorize(any());
   }

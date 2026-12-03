@@ -1,14 +1,11 @@
 package com.checkout.payment.gateway.validation;
 
 import com.checkout.payment.gateway.model.PostPaymentRequest;
-import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import org.springframework.stereotype.Component;
 
-/**
- * Composite validator: runs every rule and collects the errors. It owns no validation logic and no
- * currency knowledge — adding, removing or reordering a rule never changes this class (Open/Closed).
- */
+/** Composite validator: returns the first rule error, or empty when the request is valid. */
 @Component
 public class PaymentRequestValidator {
 
@@ -18,14 +15,16 @@ public class PaymentRequestValidator {
     this.rules = List.copyOf(rules);
   }
 
-  public List<String> validate(PostPaymentRequest request) {
+  public Optional<String> validate(PostPaymentRequest request) {
     if (request == null) {
-      return List.of("Payment request is required");
+      return Optional.of("Payment request is required");
     }
-    List<String> errors = new ArrayList<>();
     for (PaymentValidationRule rule : rules) {
-      errors.addAll(rule.validate(request));
+      Optional<String> error = rule.validate(request);
+      if (error.isPresent()) {
+        return error;
+      }
     }
-    return errors;
+    return Optional.empty();
   }
 }

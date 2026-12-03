@@ -30,15 +30,13 @@ class ExpiryRuleTest {
   @Test
   void previousMonthIsExpired() {
     assertThat(rule.validate(request(12, 2029)))
-        .containsExactly("Expiry month/year must be in the future");
+        .contains("Expiry month/year must be in the future");
   }
 
   @Test
-  void invalidMonthAndMissingYearAreReportedTogether() {
+  void invalidMonthIsReportedFirst() {
     assertThat(rule.validate(request(0, 0)))
-        .containsExactly(
-            "Expiry month must be between 1 and 12",
-            "Expiry year is required");
+        .contains("Expiry month must be between 1 and 12");
   }
 
   private PostPaymentRequest request(int month, int year) {

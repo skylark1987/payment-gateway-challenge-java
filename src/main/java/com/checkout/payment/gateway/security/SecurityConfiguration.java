@@ -11,11 +11,12 @@ import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
@@ -27,16 +28,24 @@ import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.access.AccessDeniedHandler;
 
 /**
- * OAuth2 resource-server security for the payment API. POST requires the Keycloak client role
- * {@code payment_write}, GET requires {@code payment_read}; roles come from {@code resource_access}
- * and are never carried downstream as business identity. Contract tests run with
- * {@code payment.security.enabled=false} so they do not need tokens.
+ * OAuth2 resource-server security for the payment API. The filter chain only requires a valid
+ * bearer token for payment endpoints; the required client role is declared on each controller
+ * method with {@code @PreAuthorize}. Roles come from {@code resource_access} and are never carried
+ * downstream as business identity. Contract tests run with {@code payment.security.enabled=false}
+ * so they do not need tokens.
  */
 @Configuration
 public class SecurityConfiguration {
 
   private static final Logger LOG = LoggerFactory.getLogger(SecurityConfiguration.class);
   private static final String CLIENT_ID = "payment-api";
+
+  @Configuration
+  @ConditionalOnProperty(
+      name = "payment.security.enabled", havingValue = "true", matchIfMissing = true)
+  @EnableMethodSecurity
+  static class MethodSecurityConfiguration {
+  }
 
   @Bean
   SecurityFilterChain filterChain(
@@ -59,8 +68,7 @@ public class SecurityConfiguration {
     return http
         .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
         .authorizeHttpRequests(auth -> auth
-            .requestMatchers(HttpMethod.POST, "/payment").hasRole("payment_write")
-            .requestMatchers(HttpMethod.GET, "/payment/**").hasRole("payment_read")
+            .requestMatchers("/payment", "/payment/**").authenticated()
             .anyRequest().permitAll())
         .oauth2ResourceServer(oauth -> oauth
             .authenticationEntryPoint(entryPoint)

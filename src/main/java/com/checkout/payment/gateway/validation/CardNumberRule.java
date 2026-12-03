@@ -1,7 +1,7 @@
 package com.checkout.payment.gateway.validation;
 
 import com.checkout.payment.gateway.model.PostPaymentRequest;
-import java.util.List;
+import java.util.Optional;
 import java.util.regex.Pattern;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
@@ -15,12 +15,12 @@ public class CardNumberRule implements PaymentValidationRule {
   static final String ERROR = "Card number must contain 14 to 19 numeric characters";
 
   @Override
-  public List<String> validate(PostPaymentRequest request) {
+  public Optional<String> validate(PostPaymentRequest request) {
     String cardNumber = request.getCardNumber();
     boolean valid = cardNumber != null
         && cardNumber.length() >= 14
         && cardNumber.length() <= 19
         && NUMERIC.matcher(cardNumber).matches();
-    return valid ? List.of() : List.of(ERROR);
+    return valid ? Optional.empty() : Optional.of(ERROR);
   }
 }
