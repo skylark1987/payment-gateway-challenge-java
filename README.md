@@ -270,7 +270,7 @@ MDC uses `ThreadLocal`; asynchronous dispatch would require explicit context pro
 
 ## 7. Tests
 
-`./gradlew test` runs **62 tests in 9 suites**, all passing, with no Docker dependency:
+`./gradlew test` runs **63 tests in 10 suites** (62 active plus one skipped documentation snapshot generator), all passing, with no Docker dependency:
 
 - `PaymentGatewayControllerTest`: HTTP contract, wire format, error codes, bank 400/503 split, masked responses, and authorization code stored internally but never exposed.
 - `HttpBankClientTest` (`MockRestServiceServer`): exact bank request JSON and HTTP-to-exception mapping.
@@ -279,3 +279,14 @@ MDC uses `ThreadLocal`; asynchronous dispatch would require explicit context pro
 - `PaymentGatewayServiceTest`: orchestration with mocked collaborators and record-to-response mapping on both endpoints.
 - `PaymentMetricsAspectTest`: service-layer outcome counter (creation only), all-error counter by exception type, and span tags (`payment.id`, `payment.status`, `processor.error`, `payment.error`), asserted against a `SimpleMeterRegistry` without an AOP proxy.
 - `SecurityIntegrationTest`: missing/invalid tokens return 401 before the bank call, `payment_write` is required to create a payment, `payment_read` to read one, and a token without the required role gets 403 without calling the bank.
+
+## 8. Technical documentation
+
+- [`docs/openapi.yaml`](docs/openapi.yaml) — checked-in OpenAPI 3.0.1 snapshot with the Bearer JWT scheme, field constraints and the error responses. Regenerate after changing the API:
+
+  ```bash
+  ./gradlew generateOpenApiDocs
+  ```
+
+  The file is written from the running Spring context; do not edit it by hand. The live equivalents are `/v3/api-docs` and `/swagger-ui/index.html`.
+- [`docs/adr/`](docs/adr/) — four short architecture decision records covering authentication, storage, observability and validation. Add a new record when a non-obvious choice is made.

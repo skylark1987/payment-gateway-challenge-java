@@ -31,3 +31,15 @@ dependencies {
 tasks.named('test') {
     useJUnitPlatform()
 }
+
+tasks.register('generateOpenApiDocs', Test) {
+    description = 'Regenerates docs/openapi.yaml from the Spring application context.'
+    group = 'documentation'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    systemProperty 'openapi.generate', 'true'
+    filter {
+        includeTestsMatching 'com.checkout.payment.gateway.docs.OpenApiDocumentationTest'
+    }
+}
