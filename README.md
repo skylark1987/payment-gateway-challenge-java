@@ -147,7 +147,7 @@ Request:
 }
 ```
 
-`200 OK` response:
+`201 Created` response (with a `Location: /payment/{id}` header):
 
 ```json
 {
@@ -160,6 +160,8 @@ Request:
   "amount": 1050
 }
 ```
+
+The `Location` header points at the created resource; the challenge does not require an idempotency key, so a retried request creates a new payment id. See ADR-0005.
 
 `status` is `Authorized` or `Declined` for terminal results. An invalid merchant request is `Rejected` at the gateway boundary: no id is stored, the bank is never called, and the client gets `400` with `PAYMENT_REJECTED`. The bank's `authorization_code` is stored in the internal `PaymentRecord` but is deliberately absent from this response.
 
@@ -289,4 +291,4 @@ MDC uses `ThreadLocal`; asynchronous dispatch would require explicit context pro
   ```
 
   The file is written from the running Spring context; do not edit it by hand. The live equivalents are `/v3/api-docs` and `/swagger-ui/index.html`.
-- [`docs/adr/`](docs/adr/) — four short architecture decision records covering authentication, storage, observability and validation. Add a new record when a non-obvious choice is made.
+- [`docs/adr/`](docs/adr/) — five short architecture decision records covering authentication, storage, observability, validation and the API status code. Add a new record when a non-obvious choice is made.

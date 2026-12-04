@@ -101,7 +101,7 @@ class SecurityIntegrationTest {
             .header("Authorization", "Bearer write-token")
             .contentType(MediaType.APPLICATION_JSON)
             .content(body()))
-        .andExpect(status().isOk())
+        .andExpect(status().isCreated())
         .andExpect(jsonPath("$.status").value("Authorized"));
   }
 
@@ -135,7 +135,7 @@ class SecurityIntegrationTest {
             .header("Authorization", "Bearer write-token")
             .contentType(MediaType.APPLICATION_JSON)
             .content(body()))
-        .andExpect(status().isOk())
+        .andExpect(status().isCreated())
         .andReturn().getResponse().getContentAsString();
     String id = JsonPath.read(response, "$.id");
 
@@ -150,7 +150,7 @@ class SecurityIntegrationTest {
             .header("Authorization", "Bearer write-token")
             .contentType(MediaType.APPLICATION_JSON)
             .content(body()))
-        .andExpect(status().isOk())
+        .andExpect(status().isCreated())
         .andReturn().getResponse().getContentAsString();
     String id = JsonPath.read(response, "$.id");
 

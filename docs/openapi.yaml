@@ -29,14 +29,24 @@ paths:
               $ref: '#/components/schemas/PostPaymentRequest'
         required: true
       responses:
-        "401":
-          description: UNAUTHENTICATED - missing or invalid bearer token
+        "403":
+          description: FORBIDDEN - token lacks payment_write
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-        "403":
-          description: FORBIDDEN - token lacks payment_write
+        "201":
+          description: Payment created with Authorized or Declined status
+          headers:
+            Location:
+              description: URL of the created payment resource
+              style: simple
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostPaymentResponse'
+        "400":
+          description: "PAYMENT_REJECTED, MALFORMED_REQUEST or BANK_REQUEST_INVALID"
           content:
             application/json:
               schema:
@@ -47,18 +57,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-        "400":
-          description: "PAYMENT_REJECTED, MALFORMED_REQUEST or BANK_REQUEST_INVALID"
+        "401":
+          description: UNAUTHENTICATED - missing or invalid bearer token
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-        "200":
-          description: Payment created with Authorized or Declined status
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/PostPaymentResponse'
   /payment/{id}:
     get:
       tags:
@@ -75,14 +79,14 @@ paths:
           type: string
           format: uuid
       responses:
-        "401":
-          description: UNAUTHENTICATED - missing or invalid bearer token
+        "403":
+          description: FORBIDDEN - token lacks payment_read
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-        "403":
-          description: FORBIDDEN - token lacks payment_read
+        "404":
+          description: PAYMENT_NOT_FOUND - unknown id
           content:
             application/json:
               schema:
@@ -93,18 +97,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        "401":
+          description: UNAUTHENTICATED - missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         "200":
           description: Stored payment result
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/PostPaymentResponse'
-        "404":
-          description: PAYMENT_NOT_FOUND - unknown id
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
 components:
   schemas:
     PostPaymentRequest:

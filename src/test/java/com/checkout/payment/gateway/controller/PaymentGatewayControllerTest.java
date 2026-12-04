@@ -2,6 +2,7 @@ package com.checkout.payment.gateway.controller;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
@@ -10,6 +11,7 @@ import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -96,7 +98,8 @@ class PaymentGatewayControllerTest {
     String response = mvc.perform(post("/payment")
             .contentType(MediaType.APPLICATION_JSON)
             .content(body(VALID_CARD, 4, 2030, "gbp", 1050, "123")))
-        .andExpect(status().isOk())
+        .andExpect(status().isCreated())
+        .andExpect(header().string("Location", matchesPattern("http://localhost/payment/[0-9a-f-]+")))
         .andExpect(jsonPath("$.id").isNotEmpty())
         .andExpect(jsonPath("$.status").value("Authorized"))
         .andExpect(jsonPath("$.cardNumberLastFour").value(8877))
@@ -134,7 +137,8 @@ class PaymentGatewayControllerTest {
     String response = mvc.perform(post("/payment")
             .contentType(MediaType.APPLICATION_JSON)
             .content(body("2222405343248872", 12, 2030, "USD", 100, "1234")))
-        .andExpect(status().isOk())
+        .andExpect(status().isCreated())
+        .andExpect(header().string("Location", matchesPattern("http://localhost/payment/[0-9a-f-]+")))
         .andExpect(jsonPath("$.status").value("Declined"))
         .andExpect(jsonPath("$.cardNumberLastFour").value(8872))
         .andReturn().getResponse().getContentAsString();
