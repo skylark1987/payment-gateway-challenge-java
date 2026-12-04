@@ -55,7 +55,7 @@ sequenceDiagram
             Service->>Repository: save PaymentRecord
             Note over Service: count terminal outcome by status
             Service-->>Controller: PostPaymentResponse
-            Controller-->>Client: 200 with id, status and masked last four
+            Controller-->>Client: 201 Created with Location, id, status and masked last four
         else bank answers 400 or 503
             Bank-->>Processor: error response
             Processor-->>Service: BankException
@@ -72,7 +72,7 @@ sequenceDiagram
 Prerequisites: JDK 17. Docker is only needed if you want the gateway to talk to the real bank simulator or to inspect traces locally. For a token-free local demo, run `./gradlew bootRun --args='--payment.security.enabled=false'`; tests use the same switch except `SecurityIntegrationTest`, which turns security on and mocks `JwtDecoder`.
 
 ```bash
-./gradlew test            # 62 tests; uses mocks, no Docker required
+./gradlew test            # 63 tests; uses mocks, no Docker required
 docker compose up -d      # starts Mountebank (8080), Jaeger (16686), Keycloak (8081)
 ./gradlew bootRun         # starts the gateway on port 8090
 ```
