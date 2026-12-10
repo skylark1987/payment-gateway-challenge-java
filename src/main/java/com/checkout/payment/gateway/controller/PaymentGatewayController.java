@@ -5,6 +5,7 @@ import com.checkout.payment.gateway.model.GetPaymentResponse;
 import com.checkout.payment.gateway.model.PostPaymentRequest;
 import com.checkout.payment.gateway.model.PostPaymentResponse;
 import com.checkout.payment.gateway.service.PaymentGatewayService;
+import com.checkout.payment.gateway.service.PaymentGatewayService.PaymentOutcome;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.headers.Header;
@@ -42,9 +43,11 @@ public class PaymentGatewayController {
       consumes = MediaType.APPLICATION_JSON_VALUE,
       produces = MediaType.APPLICATION_JSON_VALUE)
   @Operation(summary = "Authorize a card payment",
-      description = "Validates merchant input, asks the acquiring bank to authorize, and stores the terminal result. An Idempotency-Key reserves the attempt: retries replay the first response, or get 409 while it is still running. Requires the payment_write client role.")
+      description = "Validates merchant input, asks the acquiring bank to authorize, and stores the terminal result. An Idempotency-Key reserves the attempt: a completed key replays the first response with 200, a still-running attempt gets 409. Requires the payment_write client role.")
   @ApiResponses({
-      @ApiResponse(responseCode = "201", description = "Payment created with Authorized or Declined status, or the first response replayed for a repeated Idempotency-Key",
+      @ApiResponse(responseCode = "200", description = "Idempotent replay: the first response for a repeated Idempotency-Key, no new payment created",
+          content = @Content(schema = @Schema(implementation = PostPaymentResponse.class))),
+      @ApiResponse(responseCode = "201", description = "Payment created with Authorized or Declined status",
           headers = @Header(name = "Location", description = "URL of the created payment resource"),
           content = @Content(schema = @Schema(implementation = PostPaymentResponse.class))),
       @ApiResponse(responseCode = "400", description = "PAYMENT_REJECTED, MALFORMED_REQUEST or BANK_REQUEST_INVALID",
@@ -58,21 +61,25 @@ public class PaymentGatewayController {
       @ApiResponse(responseCode = "503", description = "BANK_UNAVAILABLE - bank call failed, safe to retry",
           content = @Content(schema = @Schema(implementation = ErrorResponse.class)))
   })
-  // Thin controller: no business logic here. It only forwards the optional Idempotency-Key;
-  // the service owns the reserve/replay/conflict decision and the repository owns the state.
-  // A replay still returns 201 + Location so a retried client sees the same resource contract.
+  // Thin controller: no business logic here. It only forwards the optional Idempotency-Key
+  // and maps the service's replay flag onto HTTP semantics: a new payment is 201 + Location,
+  // while a replay of an already-created one is 200 (nothing was created by this request).
   @PreAuthorize("hasRole('payment_write')")
   public ResponseEntity<PostPaymentResponse> processPayment(
       @RequestBody PostPaymentRequest request,
       @RequestHeader(value = "Idempotency-Key", required = false)
       @Parameter(description = "Optional client-generated key; retries with the same key return the first payment instead of calling the bank again",
           example = "order-123") String idempotencyKey) {
-    PostPaymentResponse created = paymentGatewayService.processPayment(request, idempotencyKey);
+    PaymentOutcome outcome = paymentGatewayService.processPayment(request, idempotencyKey);
+    PostPaymentResponse body = outcome.response();
+    if (outcome.replayed()) {
+      return ResponseEntity.ok(body);
+    }
     URI location = ServletUriComponentsBuilder.fromCurrentRequest()
         .path("/{id}")
-        .buildAndExpand(created.getId())
+        .buildAndExpand(body.getId())
         .toUri();
-    return ResponseEntity.created(location).body(created);
+    return ResponseEntity.created(location).body(body);
   }
 
   @GetMapping(value = "/payment/{id}", produces = MediaType.APPLICATION_JSON_VALUE)

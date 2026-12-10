@@ -24,7 +24,11 @@ The reservation has two states:
 - `PROCESSING`: key reserved, bank call in flight, no response yet.
 - `COMPLETED`: the first successful `PostPaymentResponse` is stored.
 
-A retry with a completed key returns that response verbatim (same id and `Location`). A retry with a
+A retry with a completed key returns that response verbatim (same id and status) with **`200 OK`**,
+not `201`: this request created nothing, so it should not claim a new resource or a `Location`. The
+service returns a `PaymentOutcome(response, replayed)` record; the controller maps `replayed=false`
+to `201 + Location` and `replayed=true` to `200`. This follows the common idempotency convention
+(first call 201, replays 200) while keeping the response body identical. A retry with a
 key still in `PROCESSING` throws `IdempotencyInProgressException` → `409 IDEMPOTENCY_KEY_IN_PROGRESS`,
 so the caller does not hold a thread waiting for the bank and the bank is never called twice. On any
 failure (validation, bank `400`/`503`, unexpected exception) the key is released so the same key can

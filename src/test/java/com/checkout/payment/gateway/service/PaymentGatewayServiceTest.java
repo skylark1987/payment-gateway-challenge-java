@@ -23,6 +23,7 @@ import com.checkout.payment.gateway.model.PostPaymentResponse;
 import com.checkout.payment.gateway.processor.PaymentGatewayProcessor;
 import com.checkout.payment.gateway.repository.IdempotencyRepository;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
+import com.checkout.payment.gateway.util.CardDataCipher;
 import com.checkout.payment.gateway.validation.PaymentRequestValidator;
 import java.util.ArrayList;
 import java.util.List;
@@ -54,13 +55,19 @@ class PaymentGatewayServiceTest {
   @Mock
   private PaymentResponseFactory responseFactory;
 
+  private CardDataCipher cipher;
   private PaymentGatewayService service;
 
   @BeforeEach
   void setUp() {
+    cipher = new CardDataCipher(TEST_KEY);
     service = new PaymentGatewayService(
-        repository, validator, processor, responseFactory, new IdempotencyRepository());
+        repository, validator, processor, responseFactory, new IdempotencyRepository(), cipher);
   }
+
+  private static final String TEST_KEY =
+      java.util.Base64.getEncoder().encodeToString(
+          "01234567890123456789012345678901".getBytes(java.nio.charset.StandardCharsets.UTF_8));
 
   @Test
   void processesPaymentAndStoresInternalRecord() {
@@ -71,12 +78,18 @@ class PaymentGatewayServiceTest {
         .thenReturn(new AuthorizationResult(PaymentStatus.AUTHORIZED, "auth-code"));
     when(responseFactory.toResponse(any(PaymentRecord.class))).thenReturn(response);
 
-    assertThat(service.processPayment(request, null)).isSameAs(response);
+    PaymentGatewayService.PaymentOutcome outcome = service.processPayment(request, null);
+    assertThat(outcome.response()).isSameAs(response);
+    assertThat(outcome.replayed()).isFalse();
 
     ArgumentCaptor<PaymentRecord> captor = ArgumentCaptor.forClass(PaymentRecord.class);
     verify(repository).add(captor.capture());
     assertThat(captor.getValue().status()).isEqualTo(PaymentStatus.AUTHORIZED);
     assertThat(captor.getValue().authorizationCode()).isEqualTo("auth-code");
+    // The PAN is stored as ciphertext, never plaintext, and round-trips through decryption.
+    assertThat(captor.getValue().encryptedCardNumber()).isNotEqualTo(request.getCardNumber());
+    assertThat(cipher.decrypt(captor.getValue().encryptedCardNumber()))
+        .isEqualTo(request.getCardNumber());
     verify(processor).authorizePayment(request);
     verify(responseFactory).toResponse(captor.getValue());
   }
@@ -102,9 +115,11 @@ class PaymentGatewayServiceTest {
         .thenReturn(new AuthorizationResult(PaymentStatus.AUTHORIZED, "auth-code"));
     when(responseFactory.toResponse(any(PaymentRecord.class))).thenReturn(response);
 
-    assertThat(service.processPayment(request, "key-1")).isSameAs(response);
-    assertThat(service.processPayment(request, "key-1")).isSameAs(response);
-    assertThat(service.processPayment(request, "key-2")).isSameAs(response);
+    assertThat(service.processPayment(request, "key-1").response()).isSameAs(response);
+    PaymentGatewayService.PaymentOutcome replay = service.processPayment(request, "key-1");
+    assertThat(replay.response()).isSameAs(response);
+    assertThat(replay.replayed()).isTrue(); // completed key → replay, controller will answer 200
+    assertThat(service.processPayment(request, "key-2").response()).isSameAs(response);
 
     verify(processor, times(2)).authorizePayment(request);
   }
@@ -138,7 +153,9 @@ class PaymentGatewayServiceTest {
 
     assertThatThrownBy(() -> service.processPayment(request, "retry-key"))
         .isInstanceOf(BankUnavailableException.class);
-    assertThat(service.processPayment(request, "retry-key")).isSameAs(response);
+    PaymentGatewayService.PaymentOutcome retried = service.processPayment(request, "retry-key");
+    assertThat(retried.response()).isSameAs(response);
+    assertThat(retried.replayed()).isFalse(); // the failed attempt released the key, this is a real creation
     verify(processor, times(2)).authorizePayment(request);
   }
 
@@ -165,7 +182,7 @@ class PaymentGatewayServiceTest {
       for (int i = 0; i < 8; i++) {
         futures.add(pool.submit(() -> {
           try {
-            if (service.processPayment(request, "concurrent-key") == response) {
+            if (service.processPayment(request, "concurrent-key").response() == response) {
               succeeded.incrementAndGet();
             }
           } catch (IdempotencyInProgressException ex) {
@@ -203,6 +220,16 @@ class PaymentGatewayServiceTest {
   }
 
   @Test
+  void reconcilesCardNumberByDecryptingStoredRecord() {
+    UUID id = UUID.randomUUID();
+    PaymentRecord record = record(PaymentStatus.AUTHORIZED, id, "auth-code");
+    when(repository.get(id)).thenReturn(Optional.of(record));
+
+    assertThat(service.getCardNumberForReconciliation(id)).isEqualTo("2222405343248877");
+    verifyNoInteractions(responseFactory); // decryption never flows through the public DTO factory
+  }
+
+  @Test
   void throwsWhenPaymentIsNotFound() {
     UUID id = UUID.randomUUID();
     when(repository.get(id)).thenReturn(Optional.empty());
@@ -223,7 +250,8 @@ class PaymentGatewayServiceTest {
   }
 
   private PaymentRecord record(PaymentStatus status, UUID id, String authorizationCode) {
-    return new PaymentRecord(id, status, authorizationCode, 8877, 4, 2030, "GBP", 100);
+    return new PaymentRecord(id, status, authorizationCode, 8877,
+        cipher.encrypt("2222405343248877"), 4, 2030, "GBP", 100);
   }
 
   private PostPaymentResponse response(PaymentStatus status, UUID id) {

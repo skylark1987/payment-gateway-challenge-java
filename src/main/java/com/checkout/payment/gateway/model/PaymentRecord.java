@@ -9,10 +9,14 @@ import java.util.UUID;
  *
  * <p>Which request fields are kept here, and why:
  * <ul>
- *   <li><b>Last four only</b> for the card: enough for support to identify a payment, while the
- *       full PAN never enters storage (that would pull the whole system into PCI DSS scope).</li>
+ *   <li><b>Encrypted PAN</b> ({@code encryptedCardNumber}): the full card number is retained only as
+ *       AES-GCM ciphertext, never plaintext. This is the smallest set that still allows a later
+ *       reconciliation/dispute flow to identify the exact card; a wrong key or tampered value fails
+ *       decryption rather than leaking data. The last four digits are also kept in the clear for
+ *       display, so normal reads never need to decrypt anything.</li>
  *   <li><b>No CVV at all</b>: PCI DSS forbids storing sensitive authentication data after
- *       authorization, even encrypted. It is used for the bank call and then discarded.</li>
+ *       authorization, even encrypted. It is used for the bank call and then discarded — this is a
+ *       hard line that field encryption does not relax.</li>
  *   <li><b>Expiry month/year</b> are kept because they are ordinary cardholder data useful for
  *       reconciliation, but they are never printed in logs or span tags — combined with the
  *       masked last four they add no troubleshooting value and only widen exposure.</li>
@@ -24,6 +28,7 @@ public record PaymentRecord(
     PaymentStatus status,
     String authorizationCode,
     int cardNumberLastFour,
+    String encryptedCardNumber,
     int expiryMonth,
     int expiryYear,
     String currency,

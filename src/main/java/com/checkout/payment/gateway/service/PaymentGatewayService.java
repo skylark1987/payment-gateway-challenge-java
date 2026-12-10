@@ -11,6 +11,7 @@ import com.checkout.payment.gateway.model.PostPaymentResponse;
 import com.checkout.payment.gateway.processor.PaymentGatewayProcessor;
 import com.checkout.payment.gateway.repository.IdempotencyRepository;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
+import com.checkout.payment.gateway.util.CardDataCipher;
 import com.checkout.payment.gateway.util.CardNumberMasker;
 import com.checkout.payment.gateway.util.CurrencyNormalizer;
 import com.checkout.payment.gateway.util.RequestFingerprinter;
@@ -26,6 +27,10 @@ import org.springframework.stereotype.Service;
  * record and mapping it to the public response. Bank details stay in the processor. A supplied
  * Idempotency-Key is reserved in the repository before the bank call, so a retried request either
  * replays the first response or fails fast while the first attempt is still running.
+ *
+ * <p>The PAN is encrypted before it reaches the record, so the map holds only ciphertext plus the
+ * masked last four. Decryption is intentionally not exposed through the controller — see
+ * {@link #getCardNumberForReconciliation(UUID)}.
  */
 @Service
 public class PaymentGatewayService {
@@ -37,18 +42,21 @@ public class PaymentGatewayService {
   private final PaymentGatewayProcessor processor;
   private final PaymentResponseFactory responseFactory;
   private final IdempotencyRepository idempotencyRepository;
+  private final CardDataCipher cardDataCipher;
 
   public PaymentGatewayService(
       PaymentsRepository repository,
       PaymentRequestValidator validator,
       PaymentGatewayProcessor processor,
       PaymentResponseFactory responseFactory,
-      IdempotencyRepository idempotencyRepository) {
+      IdempotencyRepository idempotencyRepository,
+      CardDataCipher cardDataCipher) {
     this.repository = repository;
     this.validator = validator;
     this.processor = processor;
     this.responseFactory = responseFactory;
     this.idempotencyRepository = idempotencyRepository;
+    this.cardDataCipher = cardDataCipher;
   }
 
   public GetPaymentResponse getPaymentById(UUID id) {
@@ -57,10 +65,27 @@ public class PaymentGatewayService {
     return responseFactory.toGetResponse(record);
   }
 
-  public PostPaymentResponse processPayment(PostPaymentRequest request, String idempotencyKey) {
+  /**
+   * Internal reconciliation helper: restores the PAN from the stored ciphertext. Deliberately not
+   * mapped to any controller/endpoint — exposing a decrypted PAN over the API would defeat the
+   * point of storing it encrypted. A real deployment would gate this behind audit logging and a
+   * separate back-office role; here it exists so the encrypt/decrypt round trip is exercised.
+   */
+  public String getCardNumberForReconciliation(UUID id) {
+    PaymentRecord record = repository.get(id)
+        .orElseThrow(() -> new EventProcessingException("Invalid ID"));
+    return cardDataCipher.decrypt(record.encryptedCardNumber());
+  }
+
+  /**
+   * Creates a payment, or replays the first response for a completed idempotency key. The
+   * {@code replayed} flag travels to the controller so it can answer 200 on a replay and 201 on a
+   * real creation — the body is identical either way, only the HTTP semantics differ.
+   */
+  public PaymentOutcome processPayment(PostPaymentRequest request, String idempotencyKey) {
     // No key: behaviour is exactly the challenge baseline, every call creates a new payment.
     if (idempotencyKey == null || idempotencyKey.isBlank()) {
-      return createPayment(request);
+      return new PaymentOutcome(createPayment(request), false);
     }
 
     // The fingerprint is computed here but never logged: it is a one-way hash of the six request
@@ -71,19 +96,24 @@ public class PaymentGatewayService {
     Optional<PostPaymentResponse> replay =
         idempotencyRepository.reserveOrGet(idempotencyKey, fingerprint);
     if (replay.isPresent()) {
-      return replay.get();
+      // Already completed earlier: this is a replay, not a new resource.
+      return new PaymentOutcome(replay.get(), true);
     }
     try {
       PostPaymentResponse response = createPayment(request);
       // Only a completed attempt is cached. Validation failures and bank 400/503 are released in
       // the catch below, so the client can safely retry with the same key.
       idempotencyRepository.complete(idempotencyKey, response);
-      return response;
+      return new PaymentOutcome(response, false);
     } catch (RuntimeException ex) {
       // Failed attempts are not kept: the client can retry with the same key.
       idempotencyRepository.release(idempotencyKey);
       throw ex;
     }
+  }
+
+  /** The payment body plus whether it came from a completed prior attempt. */
+  public record PaymentOutcome(PostPaymentResponse response, boolean replayed) {
   }
 
   private PostPaymentResponse createPayment(PostPaymentRequest request) {
@@ -99,13 +129,14 @@ public class PaymentGatewayService {
     }
 
     AuthorizationResult authorization = processor.authorizePayment(request);
-    // Store the minimum needed for reconciliation: last four only, no PAN and no CVV. Expiry is
-    // kept in the record but deliberately never logged (see the log line below).
+    // The PAN is encrypted before it enters the record; only the masked last four stays in the
+    // clear. CVV is never stored, encrypted or otherwise. Expiry is kept but never logged.
     PaymentRecord record = new PaymentRecord(
         id,
         authorization.status(),
         authorization.authorizationCode(),
         CardNumberMasker.lastFourAsNumber(request.getCardNumber()),
+        cardDataCipher.encrypt(request.getCardNumber()),
         request.getExpiryMonth(),
         request.getExpiryYear(),
         CurrencyNormalizer.normalize(request.getCurrency()),

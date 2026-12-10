@@ -24,6 +24,7 @@ import com.checkout.payment.gateway.model.BankPaymentRequest;
 import com.checkout.payment.gateway.model.BankPaymentResponse;
 import com.checkout.payment.gateway.model.PaymentRecord;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
+import com.checkout.payment.gateway.util.CardDataCipher;
 import com.jayway.jsonpath.JsonPath;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -59,6 +60,9 @@ class PaymentGatewayControllerTest {
   @Autowired
   private PaymentsRepository paymentsRepository;
 
+  @Autowired
+  private CardDataCipher cardDataCipher;
+
   @MockBean
   private BankClient bankClient;
 
@@ -66,7 +70,7 @@ class PaymentGatewayControllerTest {
   void whenPaymentWithIdExistThenCorrectPaymentIsReturned() throws Exception {
     PaymentRecord payment = new PaymentRecord(
         UUID.randomUUID(), PaymentStatus.AUTHORIZED, "auth-code",
-        4321, 12, 2030, "USD", 10);
+        4321, cardDataCipher.encrypt("2222405343248877"), 12, 2030, "USD", 10);
 
     paymentsRepository.add(payment);
 
@@ -148,7 +152,8 @@ class PaymentGatewayControllerTest {
         .andReturn().getResponse().getContentAsString();
     String firstId = JsonPath.read(first, "$.id");
     postWithKey(key)
-        .andExpect(status().isCreated())
+        .andExpect(status().isOk()) // replay of a completed key is 200, nothing was created
+        .andExpect(header().doesNotExist("Location"))
         .andExpect(jsonPath("$.id").value(firstId))
         .andExpect(jsonPath("$.status").value("Authorized"));
 

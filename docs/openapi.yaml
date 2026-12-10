@@ -21,8 +21,8 @@ paths:
       summary: Authorize a card payment
       description: "Validates merchant input, asks the acquiring bank to authorize,\
         \ and stores the terminal result. An Idempotency-Key reserves the attempt:\
-        \ retries replay the first response, or get 409 while it is still running.\
-        \ Requires the payment_write client role."
+        \ a completed key replays the first response with 200, a still-running attempt\
+        \ gets 409. Requires the payment_write client role."
       operationId: processPayment
       parameters:
       - name: Idempotency-Key
@@ -40,27 +40,32 @@ paths:
               $ref: '#/components/schemas/PostPaymentRequest'
         required: true
       responses:
-        "400":
-          description: "PAYMENT_REJECTED, MALFORMED_REQUEST or BANK_REQUEST_INVALID"
+        "201":
+          description: Payment created with Authorized or Declined status
+          headers:
+            Location:
+              description: URL of the created payment resource
+              style: simple
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostPaymentResponse'
+        "401":
+          description: UNAUTHENTICATED - missing or invalid bearer token
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        "200":
+          description: "Idempotent replay: the first response for a repeated Idempotency-Key,\
+            \ no new payment created"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostPaymentResponse'
         "409":
           description: IDEMPOTENCY_KEY_CONFLICT (different body) or IDEMPOTENCY_KEY_IN_PROGRESS
             (earlier attempt still running)
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        "403":
-          description: FORBIDDEN - token lacks payment_write
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        "401":
-          description: UNAUTHENTICATED - missing or invalid bearer token
           content:
             application/json:
               schema:
@@ -71,17 +76,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-        "201":
-          description: "Payment created with Authorized or Declined status, or the\
-            \ first response replayed for a repeated Idempotency-Key"
-          headers:
-            Location:
-              description: URL of the created payment resource
-              style: simple
+        "400":
+          description: "PAYMENT_REJECTED, MALFORMED_REQUEST or BANK_REQUEST_INVALID"
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/PostPaymentResponse'
+                $ref: '#/components/schemas/ErrorResponse'
+        "403":
+          description: FORBIDDEN - token lacks payment_write
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /payment/{id}:
     get:
       tags:
@@ -98,18 +104,12 @@ paths:
           type: string
           format: uuid
       responses:
-        "403":
-          description: FORBIDDEN - token lacks payment_read
+        "200":
+          description: Stored payment result
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        "400":
-          description: INVALID_PAYMENT_ID - path segment is not a UUID
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
+                $ref: '#/components/schemas/GetPaymentResponse'
         "401":
           description: UNAUTHENTICATED - missing or invalid bearer token
           content:
@@ -122,12 +122,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-        "200":
-          description: Stored payment result
+        "403":
+          description: FORBIDDEN - token lacks payment_read
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/GetPaymentResponse'
+                $ref: '#/components/schemas/ErrorResponse'
+        "400":
+          description: INVALID_PAYMENT_ID - path segment is not a UUID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 components:
   schemas:
     PostPaymentRequest:
@@ -168,32 +174,6 @@ components:
           example: 2030
       description: Merchant payment request. Card number and CVV are strings to preserve
         leading zeros.
-    ErrorResponse:
-      type: object
-      properties:
-        errorCode:
-          type: string
-          description: Stable machine-readable error code
-          example: BANK_UNAVAILABLE
-          enum:
-          - PAYMENT_REJECTED
-          - IDEMPOTENCY_KEY_CONFLICT
-          - IDEMPOTENCY_KEY_IN_PROGRESS
-          - PAYMENT_NOT_FOUND
-          - INVALID_PAYMENT_ID
-          - MALFORMED_REQUEST
-          - UNAUTHENTICATED
-          - FORBIDDEN
-          - BANK_UNAVAILABLE
-          - BANK_REQUEST_INVALID
-          - UNEXPECTED_ERROR
-        message:
-          type: string
-          description: Human-readable message; generic for bank and unexpected failures
-            to avoid leaking details
-          example: "Payment could not be processed, please retry later"
-      description: Uniform error response for every 4xx/5xx failure. The code is stable;
-        the message may change.
     PostPaymentResponse:
       type: object
       properties:
@@ -235,6 +215,32 @@ components:
           example: 1050
       description: "Public payment result. The full PAN, CVV and bank authorization\
         \ code are never exposed."
+    ErrorResponse:
+      type: object
+      properties:
+        errorCode:
+          type: string
+          description: Stable machine-readable error code
+          example: BANK_UNAVAILABLE
+          enum:
+          - PAYMENT_REJECTED
+          - IDEMPOTENCY_KEY_CONFLICT
+          - IDEMPOTENCY_KEY_IN_PROGRESS
+          - PAYMENT_NOT_FOUND
+          - INVALID_PAYMENT_ID
+          - MALFORMED_REQUEST
+          - UNAUTHENTICATED
+          - FORBIDDEN
+          - BANK_UNAVAILABLE
+          - BANK_REQUEST_INVALID
+          - UNEXPECTED_ERROR
+        message:
+          type: string
+          description: Human-readable message; generic for bank and unexpected failures
+            to avoid leaking details
+          example: "Payment could not be processed, please retry later"
+      description: Uniform error response for every 4xx/5xx failure. The code is stable;
+        the message may change.
     GetPaymentResponse:
       type: object
       properties:

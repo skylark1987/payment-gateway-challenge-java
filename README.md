@@ -42,8 +42,8 @@ sequenceDiagram
     Security->>Controller: authenticated request
     Controller->>Service: processPayment(request, idempotencyKey)
     alt key completed
-        Service-->>Controller: cached first response (same id, no bank call)
-        Controller-->>Client: 201 Created with the original Location
+        Service-->>Controller: cached first response + replayed=true (same id, no bank call)
+        Controller-->>Client: 200 OK with the original response (no new resource)
     else key still processing
         Service-->>Client: 409 IDEMPOTENCY_KEY_IN_PROGRESS (retry shortly)
     else new key or no key
@@ -80,7 +80,7 @@ sequenceDiagram
 Prerequisites: JDK 17. Docker is only needed if you want the gateway to talk to the real bank simulator or to inspect traces locally. For a token-free local demo, run `./gradlew bootRun --args='--payment.security.enabled=false'`; tests use the same switch except `SecurityIntegrationTest`, which turns security on and mocks `JwtDecoder`.
 
 ```bash
-./gradlew test            # 72 tests; uses mocks, no Docker required
+./gradlew test            # 78 tests; uses mocks, no Docker required
 docker compose up -d      # starts Mountebank (8080), Jaeger (16686), Keycloak (8081)
 ./gradlew bootRun         # starts the gateway on port 8090
 ```
@@ -115,7 +115,7 @@ curl -i -X POST http://localhost:8090/payment \
   -d '{"card_number":"2222405343248877","expiry_month":4,"expiry_year":2030,"currency":"GBP","amount":1050,"cvv":"123"}'
 ```
 
-Repeat that exact call with the same `Idempotency-Key`: you get the same payment id and `Location`, and the bank is called only once. Use the same `Authorization` header on `GET /payment/{id}`. Use a card ending in `1/3/5/7/9` for `Authorized`, `2/4/6/8` for `Declined`, and `0` for the simulator's `503`.
+Repeat that exact call with the same `Idempotency-Key`: you get the same payment id in the body with `200 OK` (the first call was `201 Created`) and the bank is called only once. Use the same `Authorization` header on `GET /payment/{id}`. Use a card ending in `1/3/5/7/9` for `Authorized`, `2/4/6/8` for `Declined`, and `0` for the simulator's `503`.
 
 ### Container image
 
@@ -170,9 +170,9 @@ Request:
 }
 ```
 
-The `Location` header points at the created resource. An optional `Idempotency-Key` header makes retries safe: generate one key per shopper attempt (for example an order id), and a repeated request returns the first response verbatim — same id, same status, same `Location` — without calling the bank again. Requests without the header still create a new payment each time. Only successful responses are cached, so a `503` can be retried with the same key.
+The `Location` header points at the created resource (only on `201`). An optional `Idempotency-Key` header makes retries safe: generate one key per shopper attempt (for example an order id), and a repeated request returns the first response verbatim — same id, same status — with `200 OK` instead of `201`, because nothing new was created; there is no `Location` on a replay. Requests without the header still create a new payment each time. Only successful responses are cached, so a `503` can be retried with the same key.
 
-The key is **reserved in `IdempotencyRepository` before the bank call**, with state `PROCESSING → COMPLETED`. A retry while the first attempt is still running gets `409 IDEMPOTENCY_KEY_IN_PROGRESS` (do not hold a thread waiting on the bank); a retry after completion gets the first response. A failed attempt releases the key so the same key can be retried. The service also stores a SHA-256 fingerprint of the six request fields: reusing a key with a different body returns `409 IDEMPOTENCY_KEY_CONFLICT`. Raw PAN and CVV are never stored, and the hash is only a conflict check, not a security control. The repository is in-memory, so it is per-process and lost on restart. See ADR-0005.
+The key is **reserved in `IdempotencyRepository` before the bank call**, with state `PROCESSING → COMPLETED`. A retry while the first attempt is still running gets `409 IDEMPOTENCY_KEY_IN_PROGRESS` (do not hold a thread waiting on the bank); a retry after completion gets the first response with `200 OK` (the service carries a `replayed` flag to the controller so it can pick 200 vs 201). A failed attempt releases the key so the same key can be retried. The service also stores a SHA-256 fingerprint of the six request fields: reusing a key with a different body returns `409 IDEMPOTENCY_KEY_CONFLICT`. The raw PAN is never stored (only AES-GCM ciphertext) and CVV is never stored at all; the hash is only a conflict check, not a security control. The repository is in-memory, so it is per-process and lost on restart. See ADR-0005.
 
 `status` is `Authorized` or `Declined` for terminal results. An invalid merchant request is `Rejected` at the gateway boundary: no id is stored, the bank is never called, and the client gets `400` with `PAYMENT_REJECTED`. The bank's `authorization_code` is stored in the internal `PaymentRecord` but is deliberately absent from this response.
 
@@ -241,7 +241,9 @@ Design principles used in the interview walkthrough:
 
 - Every `/payment*` call is authenticated with an OAuth2 JWT validated locally against the configured JWK set, so there is no per-request introspection call. No custom claim is required and the token is never logged.
 - The gateway does not store caller identity on the `PaymentRecord`; the payment id is the only lookup key.
-- The full PAN and CVV are never stored or returned; responses and stored records contain only `cardNumberLastFour`.
+- The PAN is stored only as AES-256-GCM ciphertext in `PaymentRecord.encryptedCardNumber` (a fresh 12-byte nonce per encryption, nonce prepended to the ciphertext, 128-bit auth tag). Responses and normal reads use only `cardNumberLastFour`, so no decryption happens on the API path. `CardDataCipher` is in `util`; the key comes from `PAYMENT_CARD_ENCRYPTION_KEY` with a dev-only default — production must set it.
+- CVV is never stored, encrypted or otherwise: PCI DSS forbids retaining sensitive authentication data after authorization. It is used only for the bank call and discarded.
+- `PaymentGatewayService.getCardNumberForReconciliation(id)` restores the PAN from ciphertext for back-office/dispute use. It is deliberately **not** mapped to an endpoint; a real deployment would audit it and gate it behind a separate role. See ADR-0006.
 - The bank's `authorization_code` is kept in the internal `PaymentRecord` for reconciliation, but neither endpoint returns it.
 - Logs mask the PAN as `****8877`, the HTTP adapter does not log bodies, and unexpected exceptions are not serialized to clients.
 - Span tags are limited to low-cardinality, non-sensitive values (`payment.id`, `payment.status`, `processor.error`); PAN, CVV and `authorization_code` never enter logs, metrics or traces.
@@ -290,13 +292,14 @@ MDC uses `ThreadLocal`; asynchronous dispatch would require explicit context pro
 
 ## 7. Tests
 
-`./gradlew test` runs **72 tests in 10 suites** (71 active plus one skipped documentation snapshot generator), all passing, with no Docker dependency:
+`./gradlew test` runs **78 tests in 11 suites** (77 active plus one skipped documentation snapshot generator), all passing, with no Docker dependency:
 
 - `PaymentGatewayControllerTest`: HTTP contract, wire format, error codes, bank 400/503 split, masked responses, authorization code stored internally but never exposed, and idempotency (same key replays the first id, different body or a still-running attempt gets `409`, different/missing keys create new payments, a failed bank call releases the key).
 - `HttpBankClientTest` (`MockRestServiceServer`): exact bank request JSON and HTTP-to-exception mapping.
 - `PaymentGatewayProcessorTest`: request translation, authorization/decline mapping, authorization code propagation, failure propagation.
 - Rule and validator tests: all field boundaries, including fixed-clock expiry tests.
-- `PaymentGatewayServiceTest`: orchestration with mocked collaborators, record-to-response mapping on both endpoints, one bank call per distinct idempotency key, conflict detection, release-on-failure, and eight concurrent requests with one key producing one bank call plus seven `IDEMPOTENCY_KEY_IN_PROGRESS` rejections.
+- `PaymentGatewayServiceTest`: orchestration with mocked collaborators, record-to-response mapping on both endpoints, one bank call per distinct idempotency key, conflict detection, release-on-failure, and eight concurrent requests with one key producing one bank call plus seven `IDEMPOTENCY_KEY_IN_PROGRESS` rejections; verifies the PAN is stored as ciphertext and round-trips through reconciliation.
+- `CardDataCipherTest`: AES-GCM round trip, unique nonce per encryption, tamper detection, wrong-key rejection, and AES-256 key-length validation.
 - `PaymentMetricsAspectTest`: service-layer outcome counter (creation only), all-error counter by exception type, and span tags (`payment.id`, `payment.status`, `processor.error`, `payment.error`), asserted against a `SimpleMeterRegistry` without an AOP proxy.
 - `SecurityIntegrationTest`: missing/invalid tokens return 401 before the bank call, `payment_write` is required to create a payment, `payment_read` to read one, and a token without the required role gets 403 without calling the bank.
 
