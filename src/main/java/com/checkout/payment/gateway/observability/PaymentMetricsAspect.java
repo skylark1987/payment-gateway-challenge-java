@@ -4,6 +4,7 @@ import com.checkout.payment.gateway.enums.PaymentStatus;
 import com.checkout.payment.gateway.exception.BankException;
 import com.checkout.payment.gateway.model.GetPaymentResponse;
 import com.checkout.payment.gateway.model.PostPaymentResponse;
+import com.checkout.payment.gateway.service.PaymentGatewayService.PaymentOutcome;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.tracing.Tracer;
 import java.util.UUID;
@@ -48,12 +49,14 @@ public class PaymentMetricsAspect {
     String method = joinPoint.getSignature().getName();
     try {
       Object result = joinPoint.proceed();
+      // processPayment now returns PaymentOutcome, so unwrap it before reading the status.
+      Object value = result instanceof PaymentOutcome outcome ? outcome.response() : result;
       PaymentStatus status = null;
       UUID id = null;
-      if (result instanceof PostPaymentResponse payment) {
+      if (value instanceof PostPaymentResponse payment) {
         status = payment.getStatus();
         id = payment.getId();
-      } else if (result instanceof GetPaymentResponse payment) {
+      } else if (value instanceof GetPaymentResponse payment) {
         status = payment.getStatus();
         id = payment.getId();
       }

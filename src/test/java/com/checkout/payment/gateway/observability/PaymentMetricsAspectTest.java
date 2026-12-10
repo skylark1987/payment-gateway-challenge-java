@@ -17,6 +17,7 @@ import com.checkout.payment.gateway.exception.BankUnavailableException;
 import com.checkout.payment.gateway.exception.EventProcessingException;
 import com.checkout.payment.gateway.exception.PaymentRejectedException;
 import com.checkout.payment.gateway.model.PostPaymentResponse;
+import com.checkout.payment.gateway.service.PaymentGatewayService.PaymentOutcome;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.tracing.Span;
 import io.micrometer.tracing.Tracer;
@@ -60,14 +61,27 @@ class PaymentMetricsAspectTest {
     PostPaymentResponse payment = new PostPaymentResponse();
     payment.setId(id);
     payment.setStatus(PaymentStatus.AUTHORIZED);
-    when(joinPoint.proceed()).thenReturn(payment);
+    PaymentOutcome outcome = new PaymentOutcome(payment, false);
+    when(joinPoint.proceed()).thenReturn(outcome);
 
-    assertThat(aspect.recordServiceCall(joinPoint)).isSameAs(payment);
+    assertThat(aspect.recordServiceCall(joinPoint)).isSameAs(outcome);
 
     assertThat(registry.get(OUTCOME).tag(STATUS_TAG, "Authorized").counter().count()).isEqualTo(1);
     assertThat(registry.find(ERROR).counter()).isNull();
     verify(span).tag("payment.id", id.toString());
     verify(span).tag("payment.status", "Authorized");
+  }
+
+  @Test
+  void recordsOutcomeForReplayedPaymentAsWell() throws Throwable {
+    PostPaymentResponse payment = new PostPaymentResponse();
+    payment.setId(UUID.randomUUID());
+    payment.setStatus(PaymentStatus.DECLINED);
+    when(joinPoint.proceed()).thenReturn(new PaymentOutcome(payment, true));
+
+    aspect.recordServiceCall(joinPoint);
+
+    assertThat(registry.get(OUTCOME).tag(STATUS_TAG, "Declined").counter().count()).isEqualTo(1);
   }
 
   @Test
