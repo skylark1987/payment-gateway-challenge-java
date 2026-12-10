@@ -77,7 +77,13 @@ public class SecurityConfiguration {
         .build();
   }
 
-  /** Reads Keycloak client roles from {@code resource_access} into Spring {@code ROLE_*} authorities. */
+  /**
+   * Reads Keycloak client roles from {@code resource_access} into Spring {@code ROLE_*} authorities.
+   *
+   * <p>Using Spring's built-in converter with a custom authorities mapper (instead of a hand-rolled
+   * JWT filter) keeps signature verification and claim handling on the framework path. The
+   * authorities only drive {@code @PreAuthorize} checks; they are never stored on the payment.
+   */
   private JwtAuthenticationConverter jwtAuthenticationConverter() {
     JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
     converter.setJwtGrantedAuthoritiesConverter(jwt -> {

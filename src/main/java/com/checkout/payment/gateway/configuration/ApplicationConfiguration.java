@@ -10,10 +10,16 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.web.client.RestTemplate;
 
+/**
+ * Infrastructure beans shared across layers: the HTTP client for the bank, strict JSON parsing, and
+ * a deterministic clock. Business rules never read configuration directly; they receive these
+ * typed beans, which keeps them unit-testable without a Spring context.
+ */
 @Configuration
 @EnableConfigurationProperties({BankProperties.class, PaymentProperties.class})
 public class ApplicationConfiguration {
 
+  /** Timeouts come from typed properties so a slow bank cannot hold a request thread forever. */
   @Bean
   public RestTemplate restTemplate(RestTemplateBuilder builder, BankProperties properties) {
     return builder

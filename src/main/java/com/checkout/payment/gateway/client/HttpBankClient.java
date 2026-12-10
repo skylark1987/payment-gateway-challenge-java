@@ -28,6 +28,11 @@ public class HttpBankClient implements BankClient {
     this.paymentsEndpoint = URI.create(properties.normalizedBaseUrl() + "/payments");
   }
 
+  /**
+   * Maps transport failures onto the two bank exception types so the web layer can return a stable
+   * 400 vs 503 split. 400 means our request was malformed (retrying won't help); everything else is
+   * treated as unavailable (safe to retry).
+   */
   @Override
   public BankPaymentResponse authorize(BankPaymentRequest request) {
     try {

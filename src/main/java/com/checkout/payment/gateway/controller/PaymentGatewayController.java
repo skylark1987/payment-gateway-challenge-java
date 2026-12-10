@@ -58,6 +58,9 @@ public class PaymentGatewayController {
       @ApiResponse(responseCode = "503", description = "BANK_UNAVAILABLE - bank call failed, safe to retry",
           content = @Content(schema = @Schema(implementation = ErrorResponse.class)))
   })
+  // Thin controller: no business logic here. It only forwards the optional Idempotency-Key;
+  // the service owns the reserve/replay/conflict decision and the repository owns the state.
+  // A replay still returns 201 + Location so a retried client sees the same resource contract.
   @PreAuthorize("hasRole('payment_write')")
   public ResponseEntity<PostPaymentResponse> processPayment(
       @RequestBody PostPaymentRequest request,

@@ -80,6 +80,10 @@ public class PostPaymentRequest implements Serializable {
     this.cvv = cvv;
   }
 
+  /**
+   * Deliberately omits cardNumber and cvv: even an accidental log of this object must not leak
+   * cardholder data. Never add them here.
+   */
   @Override
   public String toString() {
     return "PostPaymentRequest{" +

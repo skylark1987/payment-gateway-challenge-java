@@ -3,7 +3,12 @@ package com.checkout.payment.gateway.model;
 import com.checkout.payment.gateway.enums.ErrorCode;
 import io.swagger.v3.oas.annotations.media.Schema;
 
-/** Single error object returned to API clients: a stable code plus a human-readable message. */
+/**
+ * Single error object returned to API clients: a stable code plus a human-readable message.
+ *
+ * <p>The code is the enum name (machine contract); the message is best-effort and deliberately
+ * generic for bank/unexpected failures so internal details never reach the caller.
+ */
 @Schema(description = "Uniform error response for every 4xx/5xx failure. The code is stable; the message may change.")
 public class ErrorResponse {
 

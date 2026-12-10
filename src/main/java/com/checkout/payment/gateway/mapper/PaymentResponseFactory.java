@@ -5,7 +5,14 @@ import com.checkout.payment.gateway.model.PaymentRecord;
 import com.checkout.payment.gateway.model.PostPaymentResponse;
 import org.springframework.stereotype.Component;
 
-/** Maps an internal payment record to the public responses, keeping internal fields out of them. */
+/**
+ * Maps an internal payment record to the public responses, keeping internal fields out of them.
+ *
+ * <p>Explicit field-by-field copying (rather than returning the record or using a generic mapper)
+ * is intentional: adding a sensitive field to {@code PaymentRecord} cannot silently leak through
+ * the API. The authorization code is the concrete example — internal for reconciliation, never
+ * exposed here.
+ */
 @Component
 public class PaymentResponseFactory {
 

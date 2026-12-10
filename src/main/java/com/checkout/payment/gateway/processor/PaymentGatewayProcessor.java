@@ -28,6 +28,11 @@ public class PaymentGatewayProcessor {
     this.bankClient = bankClient;
   }
 
+  /**
+   * The only path that talks to the bank. It knows nothing about validation or persistence: the
+   * service validates before calling it and stores the result afterwards, so this method is a pure
+   * translate → authorize → translate step.
+   */
   public AuthorizationResult authorizePayment(PostPaymentRequest request) {
     BankPaymentRequest bankRequest = requestMapper.toBankRequest(request);
     BankPaymentResponse bankResponse = requestAuthorization(bankRequest);

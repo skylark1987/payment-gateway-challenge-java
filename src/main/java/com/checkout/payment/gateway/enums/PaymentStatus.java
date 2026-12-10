@@ -2,6 +2,11 @@ package com.checkout.payment.gateway.enums;
 
 import com.fasterxml.jackson.annotation.JsonValue;
 
+/**
+ * Terminal outcomes of a payment. AUTHORIZED/DECLINED come from the bank's boolean answer;
+ * REJECTED is set at the gateway boundary when validation fails, so no payment id is stored for it.
+ * The wire value comes from {@link #getName()} via {@code @JsonValue}, not the enum constant name.
+ */
 public enum PaymentStatus {
   AUTHORIZED("Authorized"),
   DECLINED("Declined"),

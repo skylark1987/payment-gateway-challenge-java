@@ -29,6 +29,8 @@ public class CommonExceptionHandler {
     return response(ErrorCode.PAYMENT_REJECTED, HttpStatus.BAD_REQUEST, ex.getMessage());
   }
 
+  // Both idempotency failures are 409 but mean different things to the caller: CONFLICT is
+  // permanent (wrong body for that key, use a new key), IN_PROGRESS is transient (retry later).
   @ExceptionHandler(IdempotencyConflictException.class)
   public ResponseEntity<ErrorResponse> handleIdempotencyConflict(IdempotencyConflictException ex) {
     return response(ErrorCode.IDEMPOTENCY_KEY_CONFLICT, HttpStatus.CONFLICT);

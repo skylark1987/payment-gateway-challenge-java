@@ -58,19 +58,25 @@ public class PaymentGatewayService {
   }
 
   public PostPaymentResponse processPayment(PostPaymentRequest request, String idempotencyKey) {
+    // No key: behaviour is exactly the challenge baseline, every call creates a new payment.
     if (idempotencyKey == null || idempotencyKey.isBlank()) {
       return createPayment(request);
     }
 
+    // The fingerprint is computed here but never logged: it is a one-way hash of the six request
+    // fields, used only to tell "same retry" from "same key, different body".
     String fingerprint = RequestFingerprinter.fingerprint(request);
+    // Reserve before the bank call. Whoever wins putIfAbsent owns this key for the whole attempt;
+    // a concurrent retry does not wait on a lock and does not reach the bank (it gets a 409).
     Optional<PostPaymentResponse> replay =
         idempotencyRepository.reserveOrGet(idempotencyKey, fingerprint);
     if (replay.isPresent()) {
-      LOG.info("payment.idempotent_replay id={}", replay.get().getId());
       return replay.get();
     }
     try {
       PostPaymentResponse response = createPayment(request);
+      // Only a completed attempt is cached. Validation failures and bank 400/503 are released in
+      // the catch below, so the client can safely retry with the same key.
       idempotencyRepository.complete(idempotencyKey, response);
       return response;
     } catch (RuntimeException ex) {
@@ -93,6 +99,8 @@ public class PaymentGatewayService {
     }
 
     AuthorizationResult authorization = processor.authorizePayment(request);
+    // Store the minimum needed for reconciliation: last four only, no PAN and no CVV. Expiry is
+    // kept in the record but deliberately never logged (see the log line below).
     PaymentRecord record = new PaymentRecord(
         id,
         authorization.status(),
@@ -103,6 +111,8 @@ public class PaymentGatewayService {
         CurrencyNormalizer.normalize(request.getCurrency()),
         request.getAmount());
     repository.add(record);
+    // Structured fields only: id, status, currency, amount and a masked card. No PAN, no CVV, no
+    // expiry (cardholder data with no troubleshooting value), no authorization_code (internal).
     LOG.info("payment.processed id={} status={} currency={} amount={} card={}",
         record.id(), authorization.status().getName(), record.currency(), record.amount(),
         CardNumberMasker.mask(request.getCardNumber()));
