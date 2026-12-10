@@ -3,12 +3,16 @@ package com.checkout.payment.gateway.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.checkout.payment.gateway.enums.PaymentStatus;
+import com.checkout.payment.gateway.exception.BankUnavailableException;
 import com.checkout.payment.gateway.exception.EventProcessingException;
+import com.checkout.payment.gateway.exception.IdempotencyConflictException;
+import com.checkout.payment.gateway.exception.IdempotencyInProgressException;
 import com.checkout.payment.gateway.exception.PaymentRejectedException;
 import com.checkout.payment.gateway.mapper.PaymentResponseFactory;
 import com.checkout.payment.gateway.model.AuthorizationResult;
@@ -17,10 +21,19 @@ import com.checkout.payment.gateway.model.PaymentRecord;
 import com.checkout.payment.gateway.model.PostPaymentRequest;
 import com.checkout.payment.gateway.model.PostPaymentResponse;
 import com.checkout.payment.gateway.processor.PaymentGatewayProcessor;
+import com.checkout.payment.gateway.repository.IdempotencyRepository;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
 import com.checkout.payment.gateway.validation.PaymentRequestValidator;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -45,7 +58,8 @@ class PaymentGatewayServiceTest {
 
   @BeforeEach
   void setUp() {
-    service = new PaymentGatewayService(repository, validator, processor, responseFactory);
+    service = new PaymentGatewayService(
+        repository, validator, processor, responseFactory, new IdempotencyRepository());
   }
 
   @Test
@@ -57,7 +71,7 @@ class PaymentGatewayServiceTest {
         .thenReturn(new AuthorizationResult(PaymentStatus.AUTHORIZED, "auth-code"));
     when(responseFactory.toResponse(any(PaymentRecord.class))).thenReturn(response);
 
-    assertThat(service.processPayment(request)).isSameAs(response);
+    assertThat(service.processPayment(request, null)).isSameAs(response);
 
     ArgumentCaptor<PaymentRecord> captor = ArgumentCaptor.forClass(PaymentRecord.class);
     verify(repository).add(captor.capture());
@@ -73,10 +87,107 @@ class PaymentGatewayServiceTest {
     when(validator.validate(request))
         .thenReturn(Optional.of("CVV must contain 3 or 4 numeric characters"));
 
-    assertThatThrownBy(() -> service.processPayment(request))
+    assertThatThrownBy(() -> service.processPayment(request, null))
         .isInstanceOf(PaymentRejectedException.class);
 
     verifyNoInteractions(repository, processor, responseFactory);
+  }
+
+  @Test
+  void replaysTheFirstResponseForTheSameIdempotencyKey() {
+    PostPaymentRequest request = request();
+    PostPaymentResponse response = response(PaymentStatus.AUTHORIZED, UUID.randomUUID());
+    when(validator.validate(request)).thenReturn(Optional.empty());
+    when(processor.authorizePayment(request))
+        .thenReturn(new AuthorizationResult(PaymentStatus.AUTHORIZED, "auth-code"));
+    when(responseFactory.toResponse(any(PaymentRecord.class))).thenReturn(response);
+
+    assertThat(service.processPayment(request, "key-1")).isSameAs(response);
+    assertThat(service.processPayment(request, "key-1")).isSameAs(response);
+    assertThat(service.processPayment(request, "key-2")).isSameAs(response);
+
+    verify(processor, times(2)).authorizePayment(request);
+  }
+
+  @Test
+  void rejectsSameKeyWithDifferentRequestBody() {
+    PostPaymentRequest request = request();
+    PostPaymentResponse response = response(PaymentStatus.AUTHORIZED, UUID.randomUUID());
+    when(validator.validate(request)).thenReturn(Optional.empty());
+    when(processor.authorizePayment(request))
+        .thenReturn(new AuthorizationResult(PaymentStatus.AUTHORIZED, "auth-code"));
+    when(responseFactory.toResponse(any(PaymentRecord.class))).thenReturn(response);
+
+    service.processPayment(request, "key-1");
+    request.setAmount(200);
+
+    assertThatThrownBy(() -> service.processPayment(request, "key-1"))
+        .isInstanceOf(IdempotencyConflictException.class);
+    verify(processor, times(1)).authorizePayment(request);
+  }
+
+  @Test
+  void failedAttemptReleasesKeySoItCanBeRetried() {
+    PostPaymentRequest request = request();
+    PostPaymentResponse response = response(PaymentStatus.AUTHORIZED, UUID.randomUUID());
+    when(validator.validate(request)).thenReturn(Optional.empty());
+    when(processor.authorizePayment(request))
+        .thenThrow(new BankUnavailableException("bank down"))
+        .thenReturn(new AuthorizationResult(PaymentStatus.AUTHORIZED, "auth-code"));
+    when(responseFactory.toResponse(any(PaymentRecord.class))).thenReturn(response);
+
+    assertThatThrownBy(() -> service.processPayment(request, "retry-key"))
+        .isInstanceOf(BankUnavailableException.class);
+    assertThat(service.processPayment(request, "retry-key")).isSameAs(response);
+    verify(processor, times(2)).authorizePayment(request);
+  }
+
+  @Test
+  void concurrentRequestsWithSameKeyCallBankOnceAndRejectTheRest() throws Exception {
+    PostPaymentRequest request = request();
+    PostPaymentResponse response = response(PaymentStatus.AUTHORIZED, UUID.randomUUID());
+    CountDownLatch bankEntered = new CountDownLatch(1);
+    CountDownLatch releaseBank = new CountDownLatch(1);
+    when(validator.validate(request)).thenReturn(Optional.empty());
+    when(processor.authorizePayment(request)).thenAnswer(invocation -> {
+      bankEntered.countDown();
+      releaseBank.await(5, TimeUnit.SECONDS);
+      return new AuthorizationResult(PaymentStatus.AUTHORIZED, "auth-code");
+    });
+    when(responseFactory.toResponse(any(PaymentRecord.class))).thenReturn(response);
+
+    ExecutorService pool = Executors.newFixedThreadPool(8);
+    CountDownLatch rejected = new CountDownLatch(7);
+    AtomicInteger succeeded = new AtomicInteger();
+    AtomicInteger inProgress = new AtomicInteger();
+    try {
+      List<Future<?>> futures = new ArrayList<>();
+      for (int i = 0; i < 8; i++) {
+        futures.add(pool.submit(() -> {
+          try {
+            if (service.processPayment(request, "concurrent-key") == response) {
+              succeeded.incrementAndGet();
+            }
+          } catch (IdempotencyInProgressException ex) {
+            inProgress.incrementAndGet();
+            rejected.countDown();
+          }
+          return null;
+        }));
+      }
+      assertThat(bankEntered.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(rejected.await(5, TimeUnit.SECONDS)).isTrue();
+      releaseBank.countDown();
+      for (Future<?> future : futures) {
+        future.get(5, TimeUnit.SECONDS);
+      }
+    } finally {
+      releaseBank.countDown();
+      pool.shutdownNow();
+    }
+    assertThat(succeeded.get()).isEqualTo(1);
+    assertThat(inProgress.get()).isEqualTo(7);
+    verify(processor, times(1)).authorizePayment(request);
   }
 
   @Test

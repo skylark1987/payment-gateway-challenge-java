@@ -20,8 +20,19 @@ paths:
       - Payments
       summary: Authorize a card payment
       description: "Validates merchant input, asks the acquiring bank to authorize,\
-        \ and stores the terminal result. Requires the payment_write client role."
+        \ and stores the terminal result. An Idempotency-Key reserves the attempt:\
+        \ retries replay the first response, or get 409 while it is still running.\
+        \ Requires the payment_write client role."
       operationId: processPayment
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        description: Optional client-generated key; retries with the same key return
+          the first payment instead of calling the bank again
+        required: false
+        schema:
+          type: string
+        example: order-123
       requestBody:
         content:
           application/json:
@@ -35,24 +46,15 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-        "201":
-          description: Payment created with Authorized or Declined status
-          headers:
-            Location:
-              description: URL of the created payment resource
-              style: simple
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/PostPaymentResponse'
-        "403":
-          description: FORBIDDEN - token lacks payment_write
+        "409":
+          description: IDEMPOTENCY_KEY_CONFLICT (different body) or IDEMPOTENCY_KEY_IN_PROGRESS
+            (earlier attempt still running)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-        "503":
-          description: "BANK_UNAVAILABLE - bank call failed, safe to retry"
+        "403":
+          description: FORBIDDEN - token lacks payment_write
           content:
             application/json:
               schema:
@@ -63,6 +65,23 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        "503":
+          description: "BANK_UNAVAILABLE - bank call failed, safe to retry"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "201":
+          description: "Payment created with Authorized or Declined status, or the\
+            \ first response replayed for a repeated Idempotency-Key"
+          headers:
+            Location:
+              description: URL of the created payment resource
+              style: simple
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostPaymentResponse'
   /payment/{id}:
     get:
       tags:
@@ -79,20 +98,14 @@ paths:
           type: string
           format: uuid
       responses:
-        "200":
-          description: Stored payment result
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/GetPaymentResponse'
-        "400":
-          description: INVALID_PAYMENT_ID - path segment is not a UUID
+        "403":
+          description: FORBIDDEN - token lacks payment_read
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-        "403":
-          description: FORBIDDEN - token lacks payment_read
+        "400":
+          description: INVALID_PAYMENT_ID - path segment is not a UUID
           content:
             application/json:
               schema:
@@ -109,6 +122,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        "200":
+          description: Stored payment result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetPaymentResponse'
 components:
   schemas:
     PostPaymentRequest:
@@ -158,6 +177,8 @@ components:
           example: BANK_UNAVAILABLE
           enum:
           - PAYMENT_REJECTED
+          - IDEMPOTENCY_KEY_CONFLICT
+          - IDEMPOTENCY_KEY_IN_PROGRESS
           - PAYMENT_NOT_FOUND
           - INVALID_PAYMENT_ID
           - MALFORMED_REQUEST

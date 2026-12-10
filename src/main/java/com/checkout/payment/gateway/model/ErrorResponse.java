@@ -9,7 +9,8 @@ public class ErrorResponse {
 
   @Schema(description = "Stable machine-readable error code",
       example = "BANK_UNAVAILABLE",
-      allowableValues = {"PAYMENT_REJECTED", "PAYMENT_NOT_FOUND", "INVALID_PAYMENT_ID",
+      allowableValues = {"PAYMENT_REJECTED", "IDEMPOTENCY_KEY_CONFLICT",
+          "IDEMPOTENCY_KEY_IN_PROGRESS", "PAYMENT_NOT_FOUND", "INVALID_PAYMENT_ID",
           "MALFORMED_REQUEST", "UNAUTHENTICATED", "FORBIDDEN", "BANK_UNAVAILABLE",
           "BANK_REQUEST_INVALID", "UNEXPECTED_ERROR"})
   private final String errorCode;

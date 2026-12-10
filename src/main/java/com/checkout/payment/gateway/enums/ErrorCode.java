@@ -15,6 +15,8 @@ package com.checkout.payment.gateway.enums;
 public enum ErrorCode {
 
   PAYMENT_REJECTED("Payment rejected"),
+  IDEMPOTENCY_KEY_CONFLICT("Idempotency key was already used with a different request"),
+  IDEMPOTENCY_KEY_IN_PROGRESS("A payment with this idempotency key is still being processed"),
   PAYMENT_NOT_FOUND("Payment not found"),
   INVALID_PAYMENT_ID("Invalid payment id"),
   MALFORMED_REQUEST("Malformed payment request"),

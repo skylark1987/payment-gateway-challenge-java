@@ -6,6 +6,7 @@ import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -25,6 +26,11 @@ import com.checkout.payment.gateway.model.PaymentRecord;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
 import com.jayway.jsonpath.JsonPath;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -38,6 +44,8 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.ResultActions;
 
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -127,6 +135,105 @@ class PaymentGatewayControllerTest {
     assertThat(captor.getValue().currency()).isEqualTo("GBP");
     assertThat(captor.getValue().amount()).isEqualTo(1050);
     assertThat(captor.getValue().cvv()).isEqualTo("123");
+  }
+
+  @Test
+  void sameIdempotencyKeyReplaysFirstResponseWithoutCallingBankAgain() throws Exception {
+    when(bankClient.authorize(any(BankPaymentRequest.class)))
+        .thenReturn(new BankPaymentResponse(true, "auth-code"));
+    String key = UUID.randomUUID().toString();
+
+    String first = postWithKey(key)
+        .andExpect(status().isCreated())
+        .andReturn().getResponse().getContentAsString();
+    String firstId = JsonPath.read(first, "$.id");
+    postWithKey(key)
+        .andExpect(status().isCreated())
+        .andExpect(jsonPath("$.id").value(firstId))
+        .andExpect(jsonPath("$.status").value("Authorized"));
+
+    verify(bankClient, times(1)).authorize(any());
+  }
+
+  @Test
+  void sameKeyWithDifferentBodyReturns409WithoutAnotherBankCall() throws Exception {
+    when(bankClient.authorize(any(BankPaymentRequest.class)))
+        .thenReturn(new BankPaymentResponse(true, "auth-code"));
+    String key = UUID.randomUUID().toString();
+
+    postWithKey(key, body(VALID_CARD, 4, 2030, "GBP", 1050, "123"))
+        .andExpect(status().isCreated());
+    postWithKey(key, body(VALID_CARD, 4, 2030, "GBP", 2000, "123"))
+        .andExpect(status().isConflict())
+        .andExpect(jsonPath("$.errorCode").value("IDEMPOTENCY_KEY_CONFLICT"));
+
+    verify(bankClient, times(1)).authorize(any());
+  }
+
+  @Test
+  void keyStillBeingProcessedReturns409InsteadOfCallingBankAgain() throws Exception {
+    String key = UUID.randomUUID().toString();
+    CountDownLatch bankEntered = new CountDownLatch(1);
+    CountDownLatch releaseBank = new CountDownLatch(1);
+    when(bankClient.authorize(any(BankPaymentRequest.class))).thenAnswer(invocation -> {
+      bankEntered.countDown();
+      releaseBank.await(5, TimeUnit.SECONDS);
+      return new BankPaymentResponse(true, "auth-code");
+    });
+
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    try {
+      Future<MvcResult> first = pool.submit(() -> postWithKey(key).andReturn());
+      assertThat(bankEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+      postWithKey(key)
+          .andExpect(status().isConflict())
+          .andExpect(jsonPath("$.errorCode").value("IDEMPOTENCY_KEY_IN_PROGRESS"));
+
+      releaseBank.countDown();
+      assertThat(first.get(5, TimeUnit.SECONDS).getResponse().getStatus()).isEqualTo(201);
+    } finally {
+      releaseBank.countDown();
+      pool.shutdownNow();
+    }
+    verify(bankClient, times(1)).authorize(any());
+  }
+
+  @Test
+  void differentKeysAndMissingKeyCreateSeparatePayments() throws Exception {
+    when(bankClient.authorize(any(BankPaymentRequest.class)))
+        .thenReturn(new BankPaymentResponse(true, "auth-code"));
+
+    String first = postWithKey(UUID.randomUUID().toString())
+        .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+    String second = postWithKey(UUID.randomUUID().toString())
+        .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+    String third = mvc.perform(post("/payment")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(body(VALID_CARD, 4, 2030, "GBP", 1050, "123")))
+        .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+
+    String firstId = JsonPath.read(first, "$.id");
+    assertThat((String) JsonPath.read(second, "$.id")).isNotEqualTo(firstId);
+    assertThat((String) JsonPath.read(third, "$.id")).isNotEqualTo(firstId);
+    verify(bankClient, times(3)).authorize(any());
+  }
+
+  @Test
+  void failedBankCallIsNotCachedSoRetryCanSucceed() throws Exception {
+    String key = UUID.randomUUID().toString();
+    when(bankClient.authorize(any(BankPaymentRequest.class)))
+        .thenThrow(new BankUnavailableException("bank down"))
+        .thenReturn(new BankPaymentResponse(true, "auth-code"));
+
+    postWithKey(key)
+        .andExpect(status().isServiceUnavailable())
+        .andExpect(jsonPath("$.errorCode").value("BANK_UNAVAILABLE"));
+    postWithKey(key)
+        .andExpect(status().isCreated())
+        .andExpect(jsonPath("$.status").value("Authorized"));
+
+    verify(bankClient, times(2)).authorize(any());
   }
 
   @Test
@@ -226,6 +333,17 @@ class PaymentGatewayControllerTest {
         Arguments.of(body(VALID_CARD, 4, 2030, "GBP", 0, "123"), "positive integer"),
         Arguments.of(body(VALID_CARD, 4, 2030, "GBP", 100, "12"), "3 or 4")
     );
+  }
+
+  private ResultActions postWithKey(String idempotencyKey) throws Exception {
+    return postWithKey(idempotencyKey, body(VALID_CARD, 4, 2030, "GBP", 1050, "123"));
+  }
+
+  private ResultActions postWithKey(String idempotencyKey, String requestBody) throws Exception {
+    return mvc.perform(post("/payment")
+        .header("Idempotency-Key", idempotencyKey)
+        .contentType(MediaType.APPLICATION_JSON)
+        .content(requestBody));
   }
 
   private static String body(String cardNumber, int month, int year, String currency,

@@ -29,6 +29,17 @@ public class CommonExceptionHandler {
     return response(ErrorCode.PAYMENT_REJECTED, HttpStatus.BAD_REQUEST, ex.getMessage());
   }
 
+  @ExceptionHandler(IdempotencyConflictException.class)
+  public ResponseEntity<ErrorResponse> handleIdempotencyConflict(IdempotencyConflictException ex) {
+    return response(ErrorCode.IDEMPOTENCY_KEY_CONFLICT, HttpStatus.CONFLICT);
+  }
+
+  @ExceptionHandler(IdempotencyInProgressException.class)
+  public ResponseEntity<ErrorResponse> handleIdempotencyInProgress(
+      IdempotencyInProgressException ex) {
+    return response(ErrorCode.IDEMPOTENCY_KEY_IN_PROGRESS, HttpStatus.CONFLICT);
+  }
+
   @ExceptionHandler(BankUnavailableException.class)
   public ResponseEntity<ErrorResponse> handleBankUnavailable(BankUnavailableException ex) {
     LOG.warn("Bank unavailable: {}", ex.getMessage());
