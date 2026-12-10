@@ -12,6 +12,7 @@ import static org.mockito.Mockito.when;
 
 import com.checkout.payment.gateway.enums.PaymentStatus;
 import com.checkout.payment.gateway.exception.BankRequestInvalidException;
+import com.checkout.payment.gateway.model.GetPaymentResponse;
 import com.checkout.payment.gateway.exception.BankUnavailableException;
 import com.checkout.payment.gateway.exception.EventProcessingException;
 import com.checkout.payment.gateway.exception.PaymentRejectedException;
@@ -71,16 +72,19 @@ class PaymentMetricsAspectTest {
 
   @Test
   void doesNotRecordOutcomeForGetPayment() throws Throwable {
-    PostPaymentResponse payment = new PostPaymentResponse();
-    payment.setId(UUID.randomUUID());
+    UUID id = UUID.randomUUID();
+    GetPaymentResponse payment = new GetPaymentResponse();
+    payment.setId(id);
     payment.setStatus(PaymentStatus.DECLINED);
     when(signature.getName()).thenReturn("getPaymentById");
     when(joinPoint.proceed()).thenReturn(payment);
 
-    aspect.recordServiceCall(joinPoint);
+    assertThat(aspect.recordServiceCall(joinPoint)).isSameAs(payment);
 
     assertThat(registry.find(OUTCOME).counter()).isNull();
     assertThat(registry.find(ERROR).counter()).isNull();
+    verify(span).tag("payment.id", id.toString());
+    verify(span).tag("payment.status", "Declined");
   }
 
   @Test

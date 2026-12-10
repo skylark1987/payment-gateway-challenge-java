@@ -29,8 +29,8 @@ paths:
               $ref: '#/components/schemas/PostPaymentRequest'
         required: true
       responses:
-        "403":
-          description: FORBIDDEN - token lacks payment_write
+        "400":
+          description: "PAYMENT_REJECTED, MALFORMED_REQUEST or BANK_REQUEST_INVALID"
           content:
             application/json:
               schema:
@@ -45,8 +45,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PostPaymentResponse'
-        "400":
-          description: "PAYMENT_REJECTED, MALFORMED_REQUEST or BANK_REQUEST_INVALID"
+        "403":
+          description: FORBIDDEN - token lacks payment_write
           content:
             application/json:
               schema:
@@ -79,20 +79,20 @@ paths:
           type: string
           format: uuid
       responses:
-        "403":
-          description: FORBIDDEN - token lacks payment_read
+        "200":
+          description: Stored payment result
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        "404":
-          description: PAYMENT_NOT_FOUND - unknown id
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
+                $ref: '#/components/schemas/GetPaymentResponse'
         "400":
           description: INVALID_PAYMENT_ID - path segment is not a UUID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "403":
+          description: FORBIDDEN - token lacks payment_read
           content:
             application/json:
               schema:
@@ -103,12 +103,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
-        "200":
-          description: Stored payment result
+        "404":
+          description: PAYMENT_NOT_FOUND - unknown id
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/PostPaymentResponse'
+                $ref: '#/components/schemas/ErrorResponse'
 components:
   schemas:
     PostPaymentRequest:
@@ -154,8 +154,25 @@ components:
       properties:
         errorCode:
           type: string
+          description: Stable machine-readable error code
+          example: BANK_UNAVAILABLE
+          enum:
+          - PAYMENT_REJECTED
+          - PAYMENT_NOT_FOUND
+          - INVALID_PAYMENT_ID
+          - MALFORMED_REQUEST
+          - UNAUTHENTICATED
+          - FORBIDDEN
+          - BANK_UNAVAILABLE
+          - BANK_REQUEST_INVALID
+          - UNEXPECTED_ERROR
         message:
           type: string
+          description: Human-readable message; generic for bank and unexpected failures
+            to avoid leaking details
+          example: "Payment could not be processed, please retry later"
+      description: Uniform error response for every 4xx/5xx failure. The code is stable;
+        the message may change.
     PostPaymentResponse:
       type: object
       properties:
@@ -196,6 +213,47 @@ components:
           format: int32
           example: 1050
       description: "Public payment result. The full PAN, CVV and bank authorization\
+        \ code are never exposed."
+    GetPaymentResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          description: Payment identifier used for retrieval
+          format: uuid
+          example: 8a2e5f14-8b1e-4a0c-a3d5-0f7c1c9b6f11
+        status:
+          type: string
+          description: "Terminal result: Authorized or Declined"
+          enum:
+          - Authorized
+          - Declined
+          - Rejected
+        cardNumberLastFour:
+          type: integer
+          description: Last four digits of the card number
+          format: int32
+          example: 8877
+        expiryMonth:
+          type: integer
+          description: Expiry month
+          format: int32
+          example: 4
+        expiryYear:
+          type: integer
+          description: Expiry year
+          format: int32
+          example: 2030
+        currency:
+          type: string
+          description: ISO 4217 currency code
+          example: GBP
+        amount:
+          type: integer
+          description: Amount in minor currency units
+          format: int32
+          example: 1050
+      description: "Stored payment result. The full PAN, CVV and bank authorization\
         \ code are never exposed."
   securitySchemes:
     bearer-jwt:

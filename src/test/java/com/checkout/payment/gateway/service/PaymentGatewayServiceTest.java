@@ -12,6 +12,7 @@ import com.checkout.payment.gateway.exception.EventProcessingException;
 import com.checkout.payment.gateway.exception.PaymentRejectedException;
 import com.checkout.payment.gateway.mapper.PaymentResponseFactory;
 import com.checkout.payment.gateway.model.AuthorizationResult;
+import com.checkout.payment.gateway.model.GetPaymentResponse;
 import com.checkout.payment.gateway.model.PaymentRecord;
 import com.checkout.payment.gateway.model.PostPaymentRequest;
 import com.checkout.payment.gateway.model.PostPaymentResponse;
@@ -82,11 +83,12 @@ class PaymentGatewayServiceTest {
   void mapsStoredRecordToPublicResponseOnGet() {
     UUID id = UUID.randomUUID();
     PaymentRecord record = record(PaymentStatus.AUTHORIZED, id, "auth-code");
-    PostPaymentResponse response = response(PaymentStatus.AUTHORIZED, id);
+    GetPaymentResponse response = getResponse(PaymentStatus.AUTHORIZED, id);
     when(repository.get(id)).thenReturn(Optional.of(record));
-    when(responseFactory.toResponse(record)).thenReturn(response);
+    when(responseFactory.toGetResponse(record)).thenReturn(response);
 
     assertThat(service.getPaymentById(id)).isSameAs(response);
+    verify(responseFactory).toGetResponse(record);
   }
 
   @Test
@@ -115,6 +117,18 @@ class PaymentGatewayServiceTest {
 
   private PostPaymentResponse response(PaymentStatus status, UUID id) {
     PostPaymentResponse response = new PostPaymentResponse();
+    response.setId(id);
+    response.setStatus(status);
+    response.setCardNumberLastFour(8877);
+    response.setExpiryMonth(4);
+    response.setExpiryYear(2030);
+    response.setCurrency("GBP");
+    response.setAmount(100);
+    return response;
+  }
+
+  private GetPaymentResponse getResponse(PaymentStatus status, UUID id) {
+    GetPaymentResponse response = new GetPaymentResponse();
     response.setId(id);
     response.setStatus(status);
     response.setCardNumberLastFour(8877);

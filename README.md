@@ -54,7 +54,7 @@ sequenceDiagram
             Processor-->>Service: AuthorizationResult with status and auth code
             Service->>Repository: save PaymentRecord
             Note over Service: count terminal outcome by status
-            Service-->>Controller: PostPaymentResponse
+            Service-->>Controller: PostPaymentResponse (create) / GetPaymentResponse (read)
             Controller-->>Client: 201 Created with Location, id, status and masked last four
         else bank answers 400 or 503
             Bank-->>Processor: error response
@@ -167,7 +167,7 @@ The `Location` header points at the created resource; the challenge does not req
 
 ### `GET /payment/{id}`
 
-- `200`: the same payment response as above.
+- `200`: a `GetPaymentResponse` with the same fields as the POST response above (`id`, `status`, `cardNumberLastFour`, expiry, `currency`, `amount`).
 - `404`: unknown id; `400`: path segment is not a UUID.
 
 ### Errors
@@ -211,14 +211,14 @@ Cross-cutting: PaymentMetricsAspect (AOP)
   -> Tracer (Micrometer Tracing / OpenTelemetry bridge) adds payment.id / status / error tags
 ```
 
-The service knows nothing about the bank's wire format, metrics, tracing or Spring Security. Authentication happens in the security chain before the controller; the service never sees the token or any claim. Mapping, HTTP and status translation live behind the processor; the processor returns an internal `AuthorizationResult`, the service builds an immutable `PaymentRecord` (with the authorization code) for the repository, and `PaymentResponseFactory` maps that record back to the public DTO. Business counters and span tags are woven in by package-level pointcuts; latency and request volumes come from Spring Boot's automatic HTTP meters. Validation rules, storage, bank and clock are replaceable ports. Static helpers (`CardNumberMasker`, `CurrencyNormalizer`) stay pure functions instead of becoming dependency-injected beans.
+The service knows nothing about the bank's wire format, metrics, tracing or Spring Security. Authentication happens in the security chain before the controller; the service never sees the token or any claim. Mapping, HTTP and status translation live behind the processor; the processor returns an internal `AuthorizationResult`, the service builds an immutable `PaymentRecord` (with the authorization code) for the repository, and `PaymentResponseFactory` maps that record to either public DTO (`PostPaymentResponse` for creation, `GetPaymentResponse` for retrieval). Business counters and span tags are woven in by package-level pointcuts; latency and request volumes come from Spring Boot's automatic HTTP meters. Validation rules, storage, bank and clock are replaceable ports. Static helpers (`CardNumberMasker`, `CurrencyNormalizer`) stay pure functions instead of becoming dependency-injected beans.
 
 Design principles used in the interview walkthrough:
 
 - **SRP**: one reason to change per class — orchestration, validation, bank interaction, storage, error mapping and observability are separate.
 - **OCP**: add a validation rule by implementing `PaymentValidationRule` and registering a bean; new statuses and exception types are tag values, not new counter fields; new service classes are instrumented automatically.
 - **DIP / ports and adapters**: high-level code depends on interfaces where a real boundary exists (`BankClient`, `Clock`), all constructor-injected. Storage is a concrete in-memory class and Micrometer's `MeterRegistry` is used directly because the challenge allows a single metrics backend.
-- **KISS / YAGNI**: no resolver bean for a one-line status mapping, no unused derived APIs, no abstraction added for a hypothetical second acquirer or Luhn check. Template classes that ship with the challenge (`GetPaymentResponse`, `PostPaymentRequest`) are left in place; only genuinely dead code (`PaymentStatus.PROCESSING`, the redundant `ErrorCode.errorCode` field) was removed.
+- **KISS / YAGNI**: no resolver bean for a one-line status mapping, no unused derived APIs, no abstraction added for a hypothetical second acquirer or Luhn check. The template's `PostPaymentRequest` and `GetPaymentResponse` remain in use; only genuinely dead code (`PaymentStatus.PROCESSING`, the redundant `ErrorCode.errorCode` field) was removed.
 - **Explicit over implicit**: typed `BankProperties` / `PaymentProperties` instead of string `@Value`s; currency normalization in one place; HTTP status chosen in the handler, not hidden in `ErrorCode`.
 
 ## 5. Security and data handling

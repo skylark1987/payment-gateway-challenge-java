@@ -1,9 +1,12 @@
 package com.checkout.payment.gateway.observability;
 
+import com.checkout.payment.gateway.enums.PaymentStatus;
 import com.checkout.payment.gateway.exception.BankException;
+import com.checkout.payment.gateway.model.GetPaymentResponse;
 import com.checkout.payment.gateway.model.PostPaymentResponse;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.tracing.Tracer;
+import java.util.UUID;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.annotation.Around;
 import org.aspectj.lang.annotation.Aspect;
@@ -45,13 +48,22 @@ public class PaymentMetricsAspect {
     String method = joinPoint.getSignature().getName();
     try {
       Object result = joinPoint.proceed();
+      PaymentStatus status = null;
+      UUID id = null;
       if (result instanceof PostPaymentResponse payment) {
-        String status = payment.getStatus() == null ? "unknown" : payment.getStatus().getName();
-        tagCurrentSpan("payment.id", String.valueOf(payment.getId()));
-        tagCurrentSpan("payment.status", status);
-        // GET also returns a PostPaymentResponse; only creation is a payment outcome.
+        status = payment.getStatus();
+        id = payment.getId();
+      } else if (result instanceof GetPaymentResponse payment) {
+        status = payment.getStatus();
+        id = payment.getId();
+      }
+      if (status != null || id != null) {
+        String statusName = status == null ? "unknown" : status.getName();
+        tagCurrentSpan("payment.id", String.valueOf(id));
+        tagCurrentSpan("payment.status", statusName);
+        // Only creation is a payment outcome; GET just retrieves a stored result.
         if (PROCESS_PAYMENT.equals(method)) {
-          registry.counter(OUTCOME, STATUS_TAG, status).increment();
+          registry.counter(OUTCOME, STATUS_TAG, statusName).increment();
         }
       }
       return result;

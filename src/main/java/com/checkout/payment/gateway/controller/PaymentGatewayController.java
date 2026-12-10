@@ -1,6 +1,7 @@
 package com.checkout.payment.gateway.controller;
 
 import com.checkout.payment.gateway.model.ErrorResponse;
+import com.checkout.payment.gateway.model.GetPaymentResponse;
 import com.checkout.payment.gateway.model.PostPaymentRequest;
 import com.checkout.payment.gateway.model.PostPaymentResponse;
 import com.checkout.payment.gateway.service.PaymentGatewayService;
@@ -68,7 +69,8 @@ public class PaymentGatewayController {
   @Operation(summary = "Retrieve a payment",
       description = "Returns the stored payment result by id. Requires the payment_read client role.")
   @ApiResponses({
-      @ApiResponse(responseCode = "200", description = "Stored payment result"),
+      @ApiResponse(responseCode = "200", description = "Stored payment result",
+          content = @Content(schema = @Schema(implementation = GetPaymentResponse.class))),
       @ApiResponse(responseCode = "400", description = "INVALID_PAYMENT_ID - path segment is not a UUID",
           content = @Content(schema = @Schema(implementation = ErrorResponse.class))),
       @ApiResponse(responseCode = "401", description = "UNAUTHENTICATED - missing or invalid bearer token",
@@ -79,7 +81,7 @@ public class PaymentGatewayController {
           content = @Content(schema = @Schema(implementation = ErrorResponse.class)))
   })
   @PreAuthorize("hasRole('payment_read')")
-  public ResponseEntity<PostPaymentResponse> getPostPaymentEventById(@PathVariable UUID id) {
+  public ResponseEntity<GetPaymentResponse> getPostPaymentEventById(@PathVariable UUID id) {
     return new ResponseEntity<>(paymentGatewayService.getPaymentById(id), HttpStatus.OK);
   }
 }

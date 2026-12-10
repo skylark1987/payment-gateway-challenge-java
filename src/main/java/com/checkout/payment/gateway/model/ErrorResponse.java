@@ -1,11 +1,21 @@
 package com.checkout.payment.gateway.model;
 
 import com.checkout.payment.gateway.enums.ErrorCode;
+import io.swagger.v3.oas.annotations.media.Schema;
 
 /** Single error object returned to API clients: a stable code plus a human-readable message. */
+@Schema(description = "Uniform error response for every 4xx/5xx failure. The code is stable; the message may change.")
 public class ErrorResponse {
 
+  @Schema(description = "Stable machine-readable error code",
+      example = "BANK_UNAVAILABLE",
+      allowableValues = {"PAYMENT_REJECTED", "PAYMENT_NOT_FOUND", "INVALID_PAYMENT_ID",
+          "MALFORMED_REQUEST", "UNAUTHENTICATED", "FORBIDDEN", "BANK_UNAVAILABLE",
+          "BANK_REQUEST_INVALID", "UNEXPECTED_ERROR"})
   private final String errorCode;
+
+  @Schema(description = "Human-readable message; generic for bank and unexpected failures to avoid leaking details",
+      example = "Payment could not be processed, please retry later")
   private final String message;
 
   public ErrorResponse(ErrorCode errorCode) {

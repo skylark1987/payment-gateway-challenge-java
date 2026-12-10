@@ -4,6 +4,7 @@ import com.checkout.payment.gateway.exception.EventProcessingException;
 import com.checkout.payment.gateway.exception.PaymentRejectedException;
 import com.checkout.payment.gateway.mapper.PaymentResponseFactory;
 import com.checkout.payment.gateway.model.AuthorizationResult;
+import com.checkout.payment.gateway.model.GetPaymentResponse;
 import com.checkout.payment.gateway.model.PaymentRecord;
 import com.checkout.payment.gateway.model.PostPaymentRequest;
 import com.checkout.payment.gateway.model.PostPaymentResponse;
@@ -43,10 +44,10 @@ public class PaymentGatewayService {
     this.responseFactory = responseFactory;
   }
 
-  public PostPaymentResponse getPaymentById(UUID id) {
+  public GetPaymentResponse getPaymentById(UUID id) {
     PaymentRecord record = repository.get(id)
         .orElseThrow(() -> new EventProcessingException("Invalid ID"));
-    return responseFactory.toResponse(record);
+    return responseFactory.toGetResponse(record);
   }
 
   public PostPaymentResponse processPayment(PostPaymentRequest request) {
