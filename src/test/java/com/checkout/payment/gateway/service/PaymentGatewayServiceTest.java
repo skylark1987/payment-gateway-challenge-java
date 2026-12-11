@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -25,7 +27,6 @@ import com.checkout.payment.gateway.model.PaymentRecord;
 import com.checkout.payment.gateway.model.PostPaymentRequest;
 import com.checkout.payment.gateway.model.PostPaymentResponse;
 import com.checkout.payment.gateway.processor.PaymentGatewayProcessor;
-import com.checkout.payment.gateway.repository.IdempotencyRepository;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
 import com.checkout.payment.gateway.util.CardDataCipher;
 import com.checkout.payment.gateway.validation.PaymentRequestValidator;
@@ -56,7 +57,6 @@ import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
 @ExtendWith(MockitoExtension.class)
 class PaymentGatewayServiceTest {
 
-  @Mock
   private PaymentsRepository repository;
   @Mock
   private PaymentRequestValidator validator;
@@ -76,11 +76,11 @@ class PaymentGatewayServiceTest {
         .generateUniqueName(true)
         .addScript("classpath:schema.sql")
         .build();
-    IdempotencyRepository idempotencyRepository =
-        new IdempotencyRepository(new JdbcTemplate(database), new ObjectMapper());
+    // The idempotency state machine runs against real H2; add/get stay spyable for assertions.
+    repository = spy(new PaymentsRepository(new JdbcTemplate(database), new ObjectMapper()));
     cipher = new CardDataCipher(TEST_KEY);
     service = new PaymentGatewayService(
-        repository, validator, processor, responseFactory, idempotencyRepository, cipher);
+        repository, validator, processor, responseFactory, cipher);
   }
 
   @AfterEach
@@ -193,6 +193,30 @@ class PaymentGatewayServiceTest {
   }
 
   @Test
+  void unexpectedErrorAfterBankCallIsRetryableAndReusesThePaymentId() {
+    PostPaymentRequest request = request();
+    PostPaymentResponse response = response(PaymentStatus.AUTHORIZED, UUID.randomUUID());
+    when(validator.validate(request)).thenReturn(Optional.empty());
+    when(processor.authorizePayment(eq(request), any(UUID.class)))
+        .thenReturn(new AuthorizationResult(PaymentStatus.AUTHORIZED, "auth-code"));
+    // The failure happens after the bank call: response mapping throws an unmarked RuntimeException.
+    when(responseFactory.toResponse(any(PaymentRecord.class)))
+        .thenThrow(new IllegalStateException("mapping blew up"))
+        .thenReturn(response);
+
+    assertThatThrownBy(() -> service.processPayment(request, "unexpected-key"))
+        .isInstanceOf(IllegalStateException.class);
+    PaymentGatewayService.PaymentOutcome retried = service.processPayment(request, "unexpected-key");
+    assertThat(retried.response()).isSameAs(response);
+    assertThat(retried.replayed()).isFalse();
+
+    // The unexpected 500 was kept as RETRYABLE, not frozen as FAILED: same id reached the bank twice.
+    ArgumentCaptor<UUID> ids = ArgumentCaptor.forClass(UUID.class);
+    verify(processor, times(2)).authorizePayment(eq(request), ids.capture());
+    assertThat(ids.getAllValues().get(0)).isEqualTo(ids.getAllValues().get(1));
+  }
+
+  @Test
   void terminalFailureIsStoredAndReplayedOnRetry() {
     PostPaymentRequest request = request();
     when(validator.validate(request)).thenReturn(Optional.of("Invalid CVV"));
@@ -263,7 +287,7 @@ class PaymentGatewayServiceTest {
     UUID id = UUID.randomUUID();
     PaymentRecord record = record(PaymentStatus.AUTHORIZED, id, "auth-code");
     GetPaymentResponse response = getResponse(PaymentStatus.AUTHORIZED, id);
-    when(repository.get(id)).thenReturn(Optional.of(record));
+    doReturn(Optional.of(record)).when(repository).get(id);
     when(responseFactory.toGetResponse(record)).thenReturn(response);
 
     assertThat(service.getPaymentById(id)).isSameAs(response);
@@ -274,7 +298,7 @@ class PaymentGatewayServiceTest {
   void reconcilesCardNumberByDecryptingStoredRecord() {
     UUID id = UUID.randomUUID();
     PaymentRecord record = record(PaymentStatus.AUTHORIZED, id, "auth-code");
-    when(repository.get(id)).thenReturn(Optional.of(record));
+    doReturn(Optional.of(record)).when(repository).get(id);
 
     assertThat(service.getCardNumberForReconciliation(id)).isEqualTo("2222405343248877");
     verifyNoInteractions(responseFactory); // decryption never flows through the public DTO factory
@@ -283,7 +307,7 @@ class PaymentGatewayServiceTest {
   @Test
   void throwsWhenPaymentIsNotFound() {
     UUID id = UUID.randomUUID();
-    when(repository.get(id)).thenReturn(Optional.empty());
+    doReturn(Optional.empty()).when(repository).get(id);
 
     assertThatThrownBy(() -> service.getPaymentById(id))
         .isInstanceOf(EventProcessingException.class);

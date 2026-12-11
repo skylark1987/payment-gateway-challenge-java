@@ -16,15 +16,16 @@ run with `./gradlew test` and no Docker dependency.
 
 Use one embedded H2 table, `payments`, initialized from `src/main/resources/schema.sql`. The payment
 id (generated before the bank call) is the primary key; the client's optional `idempotency_key` is
-a unique, nullable column on the same row. `PaymentsRepository` owns the payment columns: `add` is
-an id-based `MERGE` listing only those columns, so writing a result cannot overwrite the idempotency
+a unique, nullable column on the same row. A single `PaymentsRepository` owns all columns: `add` is
+an id-based `MERGE` listing only payment columns, so writing a result cannot overwrite the idempotency
 state on an in-flight or retryable attempt; `get` reconstructs the record, including `PaymentStatus`
-from its wire name, and ignores reservation-only rows that have no status yet. `IdempotencyRepository`
-owns the key, fingerprint, state and stored response columns of that same row. A terminal failure is
-kept as `FAILED` with its error response, so a retry replays it; no row is ever released or deleted.
+from its wire name, and ignores reservation-only rows that have no status yet. `begin`/`complete`/
+`markRetryable`/`fail` own the key, fingerprint, state and stored response columns of that same row.
+A terminal failure is kept as `FAILED` with its error response, so a retry replays it; no row is ever
+released or deleted.
 
-Both repositories are concrete classes injected with Spring's `JdbcTemplate`: there is only one
-implementation and no second consumer. Unit tests use `EmbeddedDatabaseBuilder` with the same
+The repository is a concrete class injected with Spring's `JdbcTemplate` and Jackson `ObjectMapper`:
+there is one implementation and one consumer. Unit tests use `EmbeddedDatabaseBuilder` with the same
 schema; Spring Boot integration tests use the datasource in `application.properties`.
 
 ## Consequences
@@ -46,7 +47,7 @@ schema; Spring Boot integration tests use the datasource in `application.propert
 - **PostgreSQL via Testcontainers**: realistic but adds Docker and migration setup for a challenge
   that does not require an external database. Rejected as over-engineering.
 - **Two tables, one per repository**: mechanically simpler SQL, but the payment id and its
-  idempotency state can then diverge. One row with distinct column owners keeps both repositories
-  and still makes the atomic insert easy.
+  idempotency state can then diverge, and two repositories add indirection for no second consumer.
+  One row in one repository keeps the atomic insert easy and the service wiring minimal.
 - **JPA/Hibernate**: adds mapping and lifecycle machinery for one table and a handful of queries;
   `JdbcTemplate` keeps the SQL explicit and the dependency surface small.

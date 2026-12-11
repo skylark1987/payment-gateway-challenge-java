@@ -22,24 +22,29 @@ also covers the case where the bank processed a request but its response was los
 
 The key is reserved before the bank call as a unique, nullable column on the H2 `payments` row —
 the same row that will hold the payment result. That unique constraint is the atomic ownership
-decision. `IdempotencyRepository` persists this state machine:
+decision. The single `PaymentsRepository` persists this state machine:
 
 - `PROCESSING`: key reserved, bank call in flight, no response yet.
 - `COMPLETED`: the first successful `PostPaymentResponse` is stored as JSON and replayed verbatim.
-- `RETRYABLE`: the attempt failed with an exception implementing `RetryableFailure` (currently
-  `BankUnavailableException`). The original payment id is kept, and a retry with the same key and
-  body moves the row back to `PROCESSING` with a conditional `UPDATE ... WHERE state = 'RETRYABLE'`
-  so only one concurrent retry takes ownership.
-- `FAILED`: a terminal failure (validation, bank `400`, unexpected exception). The HTTP status,
-  error code and message are stored as JSON; a retry with the same key and body replays that error
-  through `ReplayedFailureException` without calling the bank.
+- `RETRYABLE`: the attempt failed with anything not marked terminal. The original payment id is
+  kept, and a retry with the same key and body moves the row back to `PROCESSING` with a conditional
+  `UPDATE ... WHERE state = 'RETRYABLE'` so only one concurrent retry takes ownership.
+- `FAILED`: a terminal failure — an exception implementing `NonRetryableFailure`, i.e. a 4XX client
+  error (`PaymentRejectedException` validation `400`, `BankRequestInvalidException` bank `400`). The
+  HTTP status, error code and message are stored as JSON; a retry with the same key and body replays
+  that error through `ReplayedFailureException` without calling the bank.
+
+Retryability is decided by exclusion: only 4XX errors are terminal, **everything else is retryable
+by default**. This is deliberate: an unexpected `500` raised after the bank call (response mapping,
+H2 write) must not be frozen as a final error, because the retry can reuse the same payment id and
+still reach the bank's real answer. New terminal failure types only need to implement
+`NonRetryableFailure`; transient ones need no marker at all.
 
 A retry with a completed key returns that response with **`200 OK`**, not `201`: this request
 created nothing, so it gets no `Location`. The service returns `PaymentOutcome(response, replayed)`;
 the controller maps `replayed=false` to `201 + Location` and `replayed=true` to `200`. A retry while
 the first attempt is still `PROCESSING` throws `IdempotencyInProgressException` → `409
-IDEMPOTENCY_KEY_IN_PROGRESS` immediately. New transient failure types only need to implement
-`RetryableFailure`; everything else is terminal and replayable.
+IDEMPOTENCY_KEY_IN_PROGRESS` immediately.
 
 The repository also stores a SHA-256 fingerprint of the six request fields, computed by
 `RequestFingerprinter`. Reusing a key with a different body throws `IdempotencyConflictException` →

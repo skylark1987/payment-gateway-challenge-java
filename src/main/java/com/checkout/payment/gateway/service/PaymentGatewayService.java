@@ -1,21 +1,17 @@
 package com.checkout.payment.gateway.service;
 
-import com.checkout.payment.gateway.enums.ErrorCode;
-import com.checkout.payment.gateway.exception.BankRequestInvalidException;
 import com.checkout.payment.gateway.exception.EventProcessingException;
+import com.checkout.payment.gateway.exception.NonRetryableFailure;
 import com.checkout.payment.gateway.exception.PaymentRejectedException;
-import com.checkout.payment.gateway.exception.RetryableFailure;
 import com.checkout.payment.gateway.mapper.PaymentResponseFactory;
 import com.checkout.payment.gateway.model.AuthorizationResult;
-import com.checkout.payment.gateway.model.ErrorOutcome;
 import com.checkout.payment.gateway.model.GetPaymentResponse;
 import com.checkout.payment.gateway.model.PaymentRecord;
 import com.checkout.payment.gateway.model.PostPaymentRequest;
 import com.checkout.payment.gateway.model.PostPaymentResponse;
 import com.checkout.payment.gateway.processor.PaymentGatewayProcessor;
-import com.checkout.payment.gateway.repository.IdempotencyRepository;
-import com.checkout.payment.gateway.repository.IdempotencyRepository.Attempt;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
+import com.checkout.payment.gateway.repository.PaymentsRepository.Attempt;
 import com.checkout.payment.gateway.util.CardDataCipher;
 import com.checkout.payment.gateway.util.CardNumberMasker;
 import com.checkout.payment.gateway.util.CurrencyNormalizer;
@@ -25,7 +21,6 @@ import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 /**
@@ -48,7 +43,6 @@ public class PaymentGatewayService {
   private final PaymentRequestValidator validator;
   private final PaymentGatewayProcessor processor;
   private final PaymentResponseFactory responseFactory;
-  private final IdempotencyRepository idempotencyRepository;
   private final CardDataCipher cardDataCipher;
 
   public PaymentGatewayService(
@@ -56,13 +50,11 @@ public class PaymentGatewayService {
       PaymentRequestValidator validator,
       PaymentGatewayProcessor processor,
       PaymentResponseFactory responseFactory,
-      IdempotencyRepository idempotencyRepository,
       CardDataCipher cardDataCipher) {
     this.repository = repository;
     this.validator = validator;
     this.processor = processor;
     this.responseFactory = responseFactory;
-    this.idempotencyRepository = idempotencyRepository;
     this.cardDataCipher = cardDataCipher;
   }
 
@@ -103,7 +95,7 @@ public class PaymentGatewayService {
     String fingerprint = RequestFingerprinter.fingerprint(request);
     // The H2 primary key decides ownership atomically. A concurrent retry neither waits nor
     // reaches the bank; it gets 409 IDEMPOTENCY_KEY_IN_PROGRESS.
-    Attempt attempt = idempotencyRepository.begin(idempotencyKey, fingerprint, paymentId);
+    Attempt attempt = repository.begin(idempotencyKey, fingerprint, paymentId);
     if (attempt.isReplay()) {
       return new PaymentOutcome(attempt.replay(), true);
     }
@@ -112,35 +104,22 @@ public class PaymentGatewayService {
     try {
       response = createPayment(request, attempt.paymentId());
     } catch (RuntimeException ex) {
-      // Retryable failures can be resumed with the same payment id; everything else is terminal
-      // and stores its error response so a retry replays it instead of calling the bank again.
-      if (ex instanceof RetryableFailure) {
-        idempotencyRepository.markRetryable(idempotencyKey);
+      // Only 4XX client errors are terminal. Everything else — including an unexpected 500 from
+      // after the bank call — is retried with the same payment id, so a lost or late failure can
+      // still resolve to the bank's real answer instead of being frozen as a final error.
+      if (ex instanceof NonRetryableFailure terminal) {
+        repository.fail(idempotencyKey, terminal.errorOutcome());
       } else {
-        idempotencyRepository.fail(idempotencyKey, terminalFailure(ex));
+        repository.markRetryable(idempotencyKey);
       }
       throw ex;
     }
-    idempotencyRepository.complete(idempotencyKey, response);
+    repository.complete(idempotencyKey, response);
     return new PaymentOutcome(response, false);
   }
 
   /** The payment body plus whether it came from a completed prior attempt. */
   public record PaymentOutcome(PostPaymentResponse response, boolean replayed) {
-  }
-
-  /** The error contract a terminal failure will replay for this key. */
-  private ErrorOutcome terminalFailure(RuntimeException ex) {
-    if (ex instanceof PaymentRejectedException) {
-      return new ErrorOutcome(HttpStatus.BAD_REQUEST.value(), ErrorCode.PAYMENT_REJECTED,
-          ex.getMessage());
-    }
-    if (ex instanceof BankRequestInvalidException) {
-      return new ErrorOutcome(HttpStatus.BAD_REQUEST.value(), ErrorCode.BANK_REQUEST_INVALID,
-          ErrorCode.BANK_REQUEST_INVALID.message());
-    }
-    return new ErrorOutcome(HttpStatus.INTERNAL_SERVER_ERROR.value(), ErrorCode.UNEXPECTED_ERROR,
-        ErrorCode.UNEXPECTED_ERROR.message());
   }
 
   private PostPaymentResponse createPayment(PostPaymentRequest request, UUID paymentId) {
