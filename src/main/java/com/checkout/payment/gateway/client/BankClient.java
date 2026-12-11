@@ -10,5 +10,8 @@ import com.checkout.payment.gateway.model.BankPaymentResponse;
  */
 public interface BankClient {
 
-  BankPaymentResponse authorize(BankPaymentRequest request);
+  /**
+   * @param idempotencyKey the payment id, so the bank can deduplicate a retried authorization
+   */
+  BankPaymentResponse authorize(BankPaymentRequest request, String idempotencyKey);
 }

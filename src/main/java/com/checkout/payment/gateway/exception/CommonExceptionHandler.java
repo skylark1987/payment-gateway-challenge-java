@@ -1,6 +1,7 @@
 package com.checkout.payment.gateway.exception;
 
 import com.checkout.payment.gateway.enums.ErrorCode;
+import com.checkout.payment.gateway.model.ErrorOutcome;
 import com.checkout.payment.gateway.model.ErrorResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,6 +41,13 @@ public class CommonExceptionHandler {
   public ResponseEntity<ErrorResponse> handleIdempotencyInProgress(
       IdempotencyInProgressException ex) {
     return response(ErrorCode.IDEMPOTENCY_KEY_IN_PROGRESS, HttpStatus.CONFLICT);
+  }
+
+  /** A retry of a terminal failure returns the exact status and body of the first failure. */
+  @ExceptionHandler(ReplayedFailureException.class)
+  public ResponseEntity<ErrorResponse> handleReplayedFailure(ReplayedFailureException ex) {
+    ErrorOutcome failure = ex.failure();
+    return new ResponseEntity<>(failure.toResponse(), HttpStatus.valueOf(failure.status()));
   }
 
   @ExceptionHandler(BankUnavailableException.class)

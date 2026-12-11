@@ -5,6 +5,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -104,7 +105,7 @@ class PaymentGatewayControllerTest {
 
   @Test
   void whenBankAuthorizesThenPaymentIsStoredAndCanBeRetrieved() throws Exception {
-    when(bankClient.authorize(any(BankPaymentRequest.class)))
+    when(bankClient.authorize(any(BankPaymentRequest.class), anyString()))
         .thenReturn(new BankPaymentResponse(true, "auth-code"));
 
     String response = mvc.perform(post("/payment")
@@ -133,7 +134,10 @@ class PaymentGatewayControllerTest {
         .andExpect(content().string(not(containsString("auth-code"))));
 
     ArgumentCaptor<BankPaymentRequest> captor = ArgumentCaptor.forClass(BankPaymentRequest.class);
-    verify(bankClient).authorize(captor.capture());
+    ArgumentCaptor<String> bankKey = ArgumentCaptor.forClass(String.class);
+    verify(bankClient).authorize(captor.capture(), bankKey.capture());
+    // The bank receives our payment id as its idempotency key on every authorization.
+    assertThat(bankKey.getValue()).isEqualTo(id);
     assertThat(captor.getValue().cardNumber()).isEqualTo(VALID_CARD);
     assertThat(captor.getValue().expiryDate()).isEqualTo("04/2030");
     assertThat(captor.getValue().currency()).isEqualTo("GBP");
@@ -143,7 +147,7 @@ class PaymentGatewayControllerTest {
 
   @Test
   void sameIdempotencyKeyReplaysFirstResponseWithoutCallingBankAgain() throws Exception {
-    when(bankClient.authorize(any(BankPaymentRequest.class)))
+    when(bankClient.authorize(any(BankPaymentRequest.class), anyString()))
         .thenReturn(new BankPaymentResponse(true, "auth-code"));
     String key = UUID.randomUUID().toString();
 
@@ -157,12 +161,12 @@ class PaymentGatewayControllerTest {
         .andExpect(jsonPath("$.id").value(firstId))
         .andExpect(jsonPath("$.status").value("Authorized"));
 
-    verify(bankClient, times(1)).authorize(any());
+    verify(bankClient, times(1)).authorize(any(), anyString());
   }
 
   @Test
   void sameKeyWithDifferentBodyReturns409WithoutAnotherBankCall() throws Exception {
-    when(bankClient.authorize(any(BankPaymentRequest.class)))
+    when(bankClient.authorize(any(BankPaymentRequest.class), anyString()))
         .thenReturn(new BankPaymentResponse(true, "auth-code"));
     String key = UUID.randomUUID().toString();
 
@@ -172,7 +176,7 @@ class PaymentGatewayControllerTest {
         .andExpect(status().isConflict())
         .andExpect(jsonPath("$.errorCode").value("IDEMPOTENCY_KEY_CONFLICT"));
 
-    verify(bankClient, times(1)).authorize(any());
+    verify(bankClient, times(1)).authorize(any(), anyString());
   }
 
   @Test
@@ -180,7 +184,7 @@ class PaymentGatewayControllerTest {
     String key = UUID.randomUUID().toString();
     CountDownLatch bankEntered = new CountDownLatch(1);
     CountDownLatch releaseBank = new CountDownLatch(1);
-    when(bankClient.authorize(any(BankPaymentRequest.class))).thenAnswer(invocation -> {
+    when(bankClient.authorize(any(BankPaymentRequest.class), anyString())).thenAnswer(invocation -> {
       bankEntered.countDown();
       releaseBank.await(5, TimeUnit.SECONDS);
       return new BankPaymentResponse(true, "auth-code");
@@ -201,12 +205,12 @@ class PaymentGatewayControllerTest {
       releaseBank.countDown();
       pool.shutdownNow();
     }
-    verify(bankClient, times(1)).authorize(any());
+    verify(bankClient, times(1)).authorize(any(), anyString());
   }
 
   @Test
   void differentKeysAndMissingKeyCreateSeparatePayments() throws Exception {
-    when(bankClient.authorize(any(BankPaymentRequest.class)))
+    when(bankClient.authorize(any(BankPaymentRequest.class), anyString()))
         .thenReturn(new BankPaymentResponse(true, "auth-code"));
 
     String first = postWithKey(UUID.randomUUID().toString())
@@ -221,29 +225,34 @@ class PaymentGatewayControllerTest {
     String firstId = JsonPath.read(first, "$.id");
     assertThat((String) JsonPath.read(second, "$.id")).isNotEqualTo(firstId);
     assertThat((String) JsonPath.read(third, "$.id")).isNotEqualTo(firstId);
-    verify(bankClient, times(3)).authorize(any());
+    verify(bankClient, times(3)).authorize(any(), anyString());
   }
 
   @Test
-  void failedBankCallIsNotCachedSoRetryCanSucceed() throws Exception {
+  void retryAfterBankUnavailableReusesThePaymentIdAsBankKey() throws Exception {
     String key = UUID.randomUUID().toString();
-    when(bankClient.authorize(any(BankPaymentRequest.class)))
+    when(bankClient.authorize(any(BankPaymentRequest.class), anyString()))
         .thenThrow(new BankUnavailableException("bank down"))
         .thenReturn(new BankPaymentResponse(true, "auth-code"));
 
     postWithKey(key)
         .andExpect(status().isServiceUnavailable())
         .andExpect(jsonPath("$.errorCode").value("BANK_UNAVAILABLE"));
-    postWithKey(key)
+    String second = postWithKey(key)
         .andExpect(status().isCreated())
-        .andExpect(jsonPath("$.status").value("Authorized"));
+        .andExpect(jsonPath("$.status").value("Authorized"))
+        .andReturn().getResponse().getContentAsString();
+    postWithKey(key).andExpect(status().isOk()); // now completed, replay without another bank call
 
-    verify(bankClient, times(2)).authorize(any());
+    ArgumentCaptor<String> bankKeys = ArgumentCaptor.forClass(String.class);
+    verify(bankClient, times(2)).authorize(any(), bankKeys.capture());
+    assertThat(bankKeys.getAllValues().get(0)).isEqualTo(bankKeys.getAllValues().get(1));
+    assertThat(bankKeys.getAllValues().get(1)).isEqualTo(JsonPath.read(second, "$.id"));
   }
 
   @Test
   void whenBankDeclinesThenDeclinedPaymentIsStored() throws Exception {
-    when(bankClient.authorize(any(BankPaymentRequest.class)))
+    when(bankClient.authorize(any(BankPaymentRequest.class), anyString()))
         .thenReturn(new BankPaymentResponse(false, ""));
 
     String response = mvc.perform(post("/payment")
@@ -273,7 +282,7 @@ class PaymentGatewayControllerTest {
         .andExpect(jsonPath("$.message", containsString(expectedError)))
         .andExpect(content().string(not(containsString(VALID_CARD))));
 
-    verify(bankClient, never()).authorize(any());
+    verify(bankClient, never()).authorize(any(), anyString());
   }
 
   @ParameterizedTest
@@ -296,12 +305,12 @@ class PaymentGatewayControllerTest {
         .andExpect(status().isBadRequest())
         .andExpect(jsonPath("$.errorCode").value("MALFORMED_REQUEST"));
 
-    verify(bankClient, never()).authorize(any());
+    verify(bankClient, never()).authorize(any(), anyString());
   }
 
   @Test
   void whenBankIsUnavailableThen503IsReturned() throws Exception {
-    when(bankClient.authorize(any(BankPaymentRequest.class)))
+    when(bankClient.authorize(any(BankPaymentRequest.class), anyString()))
         .thenThrow(new BankUnavailableException("bank down"));
 
     mvc.perform(post("/payment")
@@ -315,7 +324,7 @@ class PaymentGatewayControllerTest {
 
   @Test
   void whenBankSaysGatewayRequestIsInvalidThen400IsReturned() throws Exception {
-    when(bankClient.authorize(any(BankPaymentRequest.class)))
+    when(bankClient.authorize(any(BankPaymentRequest.class), anyString()))
         .thenThrow(new BankRequestInvalidException("missing expiry_date"));
 
     mvc.perform(post("/payment")
@@ -324,6 +333,24 @@ class PaymentGatewayControllerTest {
         .andExpect(status().isBadRequest())
         .andExpect(jsonPath("$.errorCode").value("BANK_REQUEST_INVALID"))
         .andExpect(jsonPath("$.message").value("Bank rejected the request"));
+  }
+
+  @Test
+  void retryOfATerminalFailureReplaysTheSameErrorWithoutCallingTheBankAgain() throws Exception {
+    String key = UUID.randomUUID().toString();
+    when(bankClient.authorize(any(BankPaymentRequest.class), anyString()))
+        .thenThrow(new BankRequestInvalidException("missing expiry_date"));
+
+    postWithKey(key)
+        .andExpect(status().isBadRequest())
+        .andExpect(jsonPath("$.errorCode").value("BANK_REQUEST_INVALID"))
+        .andExpect(jsonPath("$.message").value("Bank rejected the request"));
+    postWithKey(key)
+        .andExpect(status().isBadRequest())
+        .andExpect(jsonPath("$.errorCode").value("BANK_REQUEST_INVALID"))
+        .andExpect(jsonPath("$.message").value("Bank rejected the request"));
+
+    verify(bankClient, times(1)).authorize(any(), anyString());
   }
 
   private static Stream<Arguments> invalidBodies() {

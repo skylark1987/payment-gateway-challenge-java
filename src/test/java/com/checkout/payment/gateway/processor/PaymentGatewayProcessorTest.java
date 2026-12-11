@@ -15,6 +15,7 @@ import com.checkout.payment.gateway.model.AuthorizationResult;
 import com.checkout.payment.gateway.model.BankPaymentRequest;
 import com.checkout.payment.gateway.model.BankPaymentResponse;
 import com.checkout.payment.gateway.model.PostPaymentRequest;
+import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -31,6 +32,7 @@ class PaymentGatewayProcessorTest {
   private BankClient bankClient;
 
   private PaymentGatewayProcessor processor;
+  private final UUID paymentId = UUID.randomUUID();
 
   @BeforeEach
   void setUp() {
@@ -42,13 +44,13 @@ class PaymentGatewayProcessorTest {
     PostPaymentRequest request = request();
     BankPaymentRequest bankRequest = bankRequest();
     when(requestMapper.toBankRequest(request)).thenReturn(bankRequest);
-    when(bankClient.authorize(bankRequest)).thenReturn(new BankPaymentResponse(true, "code"));
+    when(bankClient.authorize(bankRequest, paymentId.toString())).thenReturn(new BankPaymentResponse(true, "code"));
 
-    AuthorizationResult result = processor.authorizePayment(request);
+    AuthorizationResult result = processor.authorizePayment(request, paymentId);
 
     assertThat(result.status()).isEqualTo(PaymentStatus.AUTHORIZED);
     assertThat(result.authorizationCode()).isEqualTo("code");
-    verify(bankClient).authorize(bankRequest);
+    verify(bankClient).authorize(bankRequest, paymentId.toString());
   }
 
   @Test
@@ -56,9 +58,9 @@ class PaymentGatewayProcessorTest {
     PostPaymentRequest request = request();
     BankPaymentRequest bankRequest = bankRequest();
     when(requestMapper.toBankRequest(request)).thenReturn(bankRequest);
-    when(bankClient.authorize(bankRequest)).thenReturn(new BankPaymentResponse(false, ""));
+    when(bankClient.authorize(bankRequest, paymentId.toString())).thenReturn(new BankPaymentResponse(false, ""));
 
-    AuthorizationResult result = processor.authorizePayment(request);
+    AuthorizationResult result = processor.authorizePayment(request, paymentId);
 
     assertThat(result.status()).isEqualTo(PaymentStatus.DECLINED);
     assertThat(result.authorizationCode()).isEmpty();
@@ -69,9 +71,9 @@ class PaymentGatewayProcessorTest {
     PostPaymentRequest request = request();
     BankPaymentRequest bankRequest = bankRequest();
     when(requestMapper.toBankRequest(request)).thenReturn(bankRequest);
-    when(bankClient.authorize(bankRequest)).thenThrow(new BankUnavailableException("down"));
+    when(bankClient.authorize(bankRequest, paymentId.toString())).thenThrow(new BankUnavailableException("down"));
 
-    assertThatThrownBy(() -> processor.authorizePayment(request))
+    assertThatThrownBy(() -> processor.authorizePayment(request, paymentId))
         .isInstanceOf(BankUnavailableException.class);
   }
 
@@ -80,10 +82,10 @@ class PaymentGatewayProcessorTest {
     PostPaymentRequest request = request();
     BankPaymentRequest bankRequest = bankRequest();
     when(requestMapper.toBankRequest(request)).thenReturn(bankRequest);
-    when(bankClient.authorize(bankRequest))
+    when(bankClient.authorize(bankRequest, paymentId.toString()))
         .thenThrow(new BankRequestInvalidException("bad bank request"));
 
-    assertThatThrownBy(() -> processor.authorizePayment(request))
+    assertThatThrownBy(() -> processor.authorizePayment(request, paymentId))
         .isInstanceOf(BankRequestInvalidException.class);
   }
 
@@ -92,7 +94,7 @@ class PaymentGatewayProcessorTest {
     PostPaymentRequest request = request();
     when(requestMapper.toBankRequest(request)).thenThrow(new IllegalStateException("bad request"));
 
-    assertThatThrownBy(() -> processor.authorizePayment(request))
+    assertThatThrownBy(() -> processor.authorizePayment(request, paymentId))
         .isInstanceOf(IllegalStateException.class);
 
     verifyNoInteractions(bankClient);

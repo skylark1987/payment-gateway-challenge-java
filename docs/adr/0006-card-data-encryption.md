@@ -5,16 +5,16 @@
 
 ## Context
 
-The in-memory `PaymentsRepository` is kept (the challenge allows it and the task is to stay
-simple), but we want a defensible answer to "what if this record were durable?" Storing a full PAN
-in the clear would pull the whole service into PCI DSS scope. Storing nothing at all (last four
-only) is the smallest footprint, but then a later dispute/reconciliation flow cannot identify the
-exact card.
+Payment records are persisted in embedded H2 (ADR-0002), so this is effectively durable for the
+life of the process. Storing a full PAN in the clear would pull the whole service into PCI DSS
+scope. Storing nothing at all (last four only) is the smallest footprint, but then a later
+dispute/reconciliation flow cannot identify the exact card.
 
 ## Decision
 
-Keep the `ConcurrentHashMap` storage, but store the PAN as **AES-256-GCM ciphertext** in
-`PaymentRecord.encryptedCardNumber` via `util/CardDataCipher`:
+Store the PAN as **AES-256-GCM ciphertext** in `PaymentRecord.encryptedCardNumber` via
+`util/CardDataCipher`; that ciphertext is what `PaymentsRepository` writes to
+`payments.encrypted_card_number`:
 
 - 32-byte key supplied by `PAYMENT_CARD_ENCRYPTION_KEY`; a dev default exists for local runs only.
 - Fresh random 12-byte nonce per encryption, prepended to the ciphertext and stored in the same
@@ -38,7 +38,7 @@ benefit of encrypting it at rest.
 - This is **single-key** field encryption. A production system should use envelope encryption
   (per-record data keys wrapped by a KEK in KMS/Vault) so keys can be rotated without re-encrypting
   every record, plus key rotation, least-privilege access and audit logging of decrypts.
-- An in-memory map is still lost on restart; encryption does not change durability. Moving to a
-  database is a separate decision (ADR-0002).
+- Embedded H2 is still in-memory and lost on restart; encryption does not change durability.
+  Pointing the same repository at a shared database is a deployment decision (ADR-0002).
 - A static key shared by all records means all records must be re-encrypted on rotation; acceptable
   for an exercise, not for production.

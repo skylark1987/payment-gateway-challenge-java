@@ -7,6 +7,7 @@ import com.checkout.payment.gateway.model.AuthorizationResult;
 import com.checkout.payment.gateway.model.BankPaymentRequest;
 import com.checkout.payment.gateway.model.BankPaymentResponse;
 import com.checkout.payment.gateway.model.PostPaymentRequest;
+import java.util.UUID;
 import org.springframework.stereotype.Component;
 
 /**
@@ -31,16 +32,13 @@ public class PaymentGatewayProcessor {
   /**
    * The only path that talks to the bank. It knows nothing about validation or persistence: the
    * service validates before calling it and stores the result afterwards, so this method is a pure
-   * translate → authorize → translate step.
+   * translate → authorize → translate step. {@code paymentId} is passed on as the bank's
+   * idempotency key so a retried attempt cannot authorize twice at the acquirer.
    */
-  public AuthorizationResult authorizePayment(PostPaymentRequest request) {
+  public AuthorizationResult authorizePayment(PostPaymentRequest request, UUID paymentId) {
     BankPaymentRequest bankRequest = requestMapper.toBankRequest(request);
-    BankPaymentResponse bankResponse = requestAuthorization(bankRequest);
+    BankPaymentResponse bankResponse = bankClient.authorize(bankRequest, paymentId.toString());
     return new AuthorizationResult(
         PaymentStatus.fromAuthorized(bankResponse.authorized()), bankResponse.authorizationCode());
-  }
-
-  private BankPaymentResponse requestAuthorization(BankPaymentRequest bankRequest) {
-    return bankClient.authorize(bankRequest);
   }
 }

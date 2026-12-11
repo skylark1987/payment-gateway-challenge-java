@@ -8,6 +8,8 @@ import com.checkout.payment.gateway.model.BankPaymentResponse;
 import java.net.URI;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpStatusCodeException;
@@ -19,6 +21,7 @@ import org.springframework.web.client.RestTemplate;
 public class HttpBankClient implements BankClient {
 
   private static final Logger LOG = LoggerFactory.getLogger(HttpBankClient.class);
+  private static final String IDEMPOTENCY_HEADER = "Idempotency-Key";
 
   private final RestTemplate restTemplate;
   private final URI paymentsEndpoint;
@@ -34,10 +37,12 @@ public class HttpBankClient implements BankClient {
    * treated as unavailable (safe to retry).
    */
   @Override
-  public BankPaymentResponse authorize(BankPaymentRequest request) {
+  public BankPaymentResponse authorize(BankPaymentRequest request, String idempotencyKey) {
+    HttpHeaders headers = new HttpHeaders();
+    headers.set(IDEMPOTENCY_HEADER, idempotencyKey);
     try {
       ResponseEntity<BankPaymentResponse> response = restTemplate.postForEntity(
-          paymentsEndpoint, request, BankPaymentResponse.class);
+          paymentsEndpoint, new HttpEntity<>(request, headers), BankPaymentResponse.class);
       if (response.getBody() == null) {
         throw new BankUnavailableException("Bank returned an empty response");
       }

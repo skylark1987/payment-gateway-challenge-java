@@ -62,7 +62,7 @@ class SecurityIntegrationTest {
           .claim("resource_access", Map.of("payment-api", Map.of("roles", rolesFor(token))))
           .build();
     });
-    when(bankClient.authorize(any(BankPaymentRequest.class)))
+    when(bankClient.authorize(any(BankPaymentRequest.class), anyString()))
         .thenReturn(new BankPaymentResponse(true, "auth-code"));
   }
 
@@ -82,7 +82,7 @@ class SecurityIntegrationTest {
         .andExpect(status().isUnauthorized())
         .andExpect(jsonPath("$.errorCode").value("UNAUTHENTICATED"));
 
-    verify(bankClient, times(0)).authorize(any());
+    verify(bankClient, times(0)).authorize(any(), anyString());
   }
 
   @Test
@@ -114,7 +114,7 @@ class SecurityIntegrationTest {
         .andExpect(status().isForbidden())
         .andExpect(jsonPath("$.errorCode").value("FORBIDDEN"));
 
-    verify(bankClient, times(0)).authorize(any());
+    verify(bankClient, times(0)).authorize(any(), anyString());
   }
 
   @Test
@@ -126,7 +126,7 @@ class SecurityIntegrationTest {
         .andExpect(status().isForbidden())
         .andExpect(jsonPath("$.errorCode").value("FORBIDDEN"));
 
-    verify(bankClient, times(0)).authorize(any());
+    verify(bankClient, times(0)).authorize(any(), anyString());
   }
 
   @Test

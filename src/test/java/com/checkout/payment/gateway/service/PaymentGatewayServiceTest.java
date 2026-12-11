@@ -2,7 +2,9 @@ package com.checkout.payment.gateway.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -14,8 +16,10 @@ import com.checkout.payment.gateway.exception.EventProcessingException;
 import com.checkout.payment.gateway.exception.IdempotencyConflictException;
 import com.checkout.payment.gateway.exception.IdempotencyInProgressException;
 import com.checkout.payment.gateway.exception.PaymentRejectedException;
+import com.checkout.payment.gateway.exception.ReplayedFailureException;
 import com.checkout.payment.gateway.mapper.PaymentResponseFactory;
 import com.checkout.payment.gateway.model.AuthorizationResult;
+import com.checkout.payment.gateway.model.ErrorOutcome;
 import com.checkout.payment.gateway.model.GetPaymentResponse;
 import com.checkout.payment.gateway.model.PaymentRecord;
 import com.checkout.payment.gateway.model.PostPaymentRequest;
@@ -25,6 +29,7 @@ import com.checkout.payment.gateway.repository.IdempotencyRepository;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
 import com.checkout.payment.gateway.util.CardDataCipher;
 import com.checkout.payment.gateway.validation.PaymentRequestValidator;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -35,14 +40,19 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabase;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseBuilder;
+import org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType;
 
-/** Unit tests for orchestration: collaborators are mocked, so no Spring context is needed. */
+/** Unit tests for orchestration: collaborators are mocked, idempotency state uses real H2. */
 @ExtendWith(MockitoExtension.class)
 class PaymentGatewayServiceTest {
 
@@ -55,14 +65,27 @@ class PaymentGatewayServiceTest {
   @Mock
   private PaymentResponseFactory responseFactory;
 
+  private EmbeddedDatabase database;
   private CardDataCipher cipher;
   private PaymentGatewayService service;
 
   @BeforeEach
   void setUp() {
+    database = new EmbeddedDatabaseBuilder()
+        .setType(EmbeddedDatabaseType.H2)
+        .generateUniqueName(true)
+        .addScript("classpath:schema.sql")
+        .build();
+    IdempotencyRepository idempotencyRepository =
+        new IdempotencyRepository(new JdbcTemplate(database), new ObjectMapper());
     cipher = new CardDataCipher(TEST_KEY);
     service = new PaymentGatewayService(
-        repository, validator, processor, responseFactory, new IdempotencyRepository(), cipher);
+        repository, validator, processor, responseFactory, idempotencyRepository, cipher);
+  }
+
+  @AfterEach
+  void tearDown() {
+    database.shutdown();
   }
 
   private static final String TEST_KEY =
@@ -74,7 +97,7 @@ class PaymentGatewayServiceTest {
     PostPaymentRequest request = request();
     PostPaymentResponse response = response(PaymentStatus.AUTHORIZED, UUID.randomUUID());
     when(validator.validate(request)).thenReturn(Optional.empty());
-    when(processor.authorizePayment(request))
+    when(processor.authorizePayment(eq(request), any(UUID.class)))
         .thenReturn(new AuthorizationResult(PaymentStatus.AUTHORIZED, "auth-code"));
     when(responseFactory.toResponse(any(PaymentRecord.class))).thenReturn(response);
 
@@ -90,7 +113,10 @@ class PaymentGatewayServiceTest {
     assertThat(captor.getValue().encryptedCardNumber()).isNotEqualTo(request.getCardNumber());
     assertThat(cipher.decrypt(captor.getValue().encryptedCardNumber()))
         .isEqualTo(request.getCardNumber());
-    verify(processor).authorizePayment(request);
+    // The same generated id is used for the record, the response and the bank idempotency key.
+    ArgumentCaptor<UUID> idCaptor = ArgumentCaptor.forClass(UUID.class);
+    verify(processor).authorizePayment(eq(request), idCaptor.capture());
+    assertThat(captor.getValue().id()).isEqualTo(idCaptor.getValue());
     verify(responseFactory).toResponse(captor.getValue());
   }
 
@@ -111,17 +137,18 @@ class PaymentGatewayServiceTest {
     PostPaymentRequest request = request();
     PostPaymentResponse response = response(PaymentStatus.AUTHORIZED, UUID.randomUUID());
     when(validator.validate(request)).thenReturn(Optional.empty());
-    when(processor.authorizePayment(request))
+    when(processor.authorizePayment(eq(request), any(UUID.class)))
         .thenReturn(new AuthorizationResult(PaymentStatus.AUTHORIZED, "auth-code"));
     when(responseFactory.toResponse(any(PaymentRecord.class))).thenReturn(response);
 
     assertThat(service.processPayment(request, "key-1").response()).isSameAs(response);
     PaymentGatewayService.PaymentOutcome replay = service.processPayment(request, "key-1");
-    assertThat(replay.response()).isSameAs(response);
+    // The replay is restored from H2, so compare its contents rather than object identity.
+    assertThat(replay.response()).usingRecursiveComparison().isEqualTo(response);
     assertThat(replay.replayed()).isTrue(); // completed key → replay, controller will answer 200
     assertThat(service.processPayment(request, "key-2").response()).isSameAs(response);
 
-    verify(processor, times(2)).authorizePayment(request);
+    verify(processor, times(2)).authorizePayment(eq(request), any(UUID.class));
   }
 
   @Test
@@ -129,7 +156,7 @@ class PaymentGatewayServiceTest {
     PostPaymentRequest request = request();
     PostPaymentResponse response = response(PaymentStatus.AUTHORIZED, UUID.randomUUID());
     when(validator.validate(request)).thenReturn(Optional.empty());
-    when(processor.authorizePayment(request))
+    when(processor.authorizePayment(eq(request), any(UUID.class)))
         .thenReturn(new AuthorizationResult(PaymentStatus.AUTHORIZED, "auth-code"));
     when(responseFactory.toResponse(any(PaymentRecord.class))).thenReturn(response);
 
@@ -138,15 +165,15 @@ class PaymentGatewayServiceTest {
 
     assertThatThrownBy(() -> service.processPayment(request, "key-1"))
         .isInstanceOf(IdempotencyConflictException.class);
-    verify(processor, times(1)).authorizePayment(request);
+    verify(processor, times(1)).authorizePayment(eq(request), any(UUID.class));
   }
 
   @Test
-  void failedAttemptReleasesKeySoItCanBeRetried() {
+  void retryableFailureKeepsPaymentIdSoBankSeesTheSameKey() {
     PostPaymentRequest request = request();
     PostPaymentResponse response = response(PaymentStatus.AUTHORIZED, UUID.randomUUID());
     when(validator.validate(request)).thenReturn(Optional.empty());
-    when(processor.authorizePayment(request))
+    when(processor.authorizePayment(eq(request), any(UUID.class)))
         .thenThrow(new BankUnavailableException("bank down"))
         .thenReturn(new AuthorizationResult(PaymentStatus.AUTHORIZED, "auth-code"));
     when(responseFactory.toResponse(any(PaymentRecord.class))).thenReturn(response);
@@ -155,8 +182,32 @@ class PaymentGatewayServiceTest {
         .isInstanceOf(BankUnavailableException.class);
     PaymentGatewayService.PaymentOutcome retried = service.processPayment(request, "retry-key");
     assertThat(retried.response()).isSameAs(response);
-    assertThat(retried.replayed()).isFalse(); // the failed attempt released the key, this is a real creation
-    verify(processor, times(2)).authorizePayment(request);
+    assertThat(retried.replayed()).isFalse(); // a real creation, not a replay of a failed attempt
+
+    ArgumentCaptor<UUID> ids = ArgumentCaptor.forClass(UUID.class);
+    verify(processor, times(2)).authorizePayment(eq(request), ids.capture());
+    assertThat(ids.getAllValues().get(0)).isEqualTo(ids.getAllValues().get(1));
+    // Once the retry completes, the key behaves like any other completed key.
+    assertThat(service.processPayment(request, "retry-key").replayed()).isTrue();
+    verify(processor, times(2)).authorizePayment(eq(request), any(UUID.class));
+  }
+
+  @Test
+  void terminalFailureIsStoredAndReplayedOnRetry() {
+    PostPaymentRequest request = request();
+    when(validator.validate(request)).thenReturn(Optional.of("Invalid CVV"));
+
+    assertThatThrownBy(() -> service.processPayment(request, "rejected-key"))
+        .isInstanceOf(PaymentRejectedException.class);
+
+    ReplayedFailureException replay = catchThrowableOfType(
+        () -> service.processPayment(request, "rejected-key"), ReplayedFailureException.class);
+    assertThat(replay).isNotNull();
+    ErrorOutcome failure = replay.failure();
+    assertThat(failure.status()).isEqualTo(400);
+    assertThat(failure.errorCode()).isEqualTo("PAYMENT_REJECTED");
+    assertThat(failure.message()).isEqualTo("Invalid CVV");
+    verifyNoInteractions(processor, responseFactory);
   }
 
   @Test
@@ -166,7 +217,7 @@ class PaymentGatewayServiceTest {
     CountDownLatch bankEntered = new CountDownLatch(1);
     CountDownLatch releaseBank = new CountDownLatch(1);
     when(validator.validate(request)).thenReturn(Optional.empty());
-    when(processor.authorizePayment(request)).thenAnswer(invocation -> {
+    when(processor.authorizePayment(eq(request), any(UUID.class))).thenAnswer(invocation -> {
       bankEntered.countDown();
       releaseBank.await(5, TimeUnit.SECONDS);
       return new AuthorizationResult(PaymentStatus.AUTHORIZED, "auth-code");
@@ -204,7 +255,7 @@ class PaymentGatewayServiceTest {
     }
     assertThat(succeeded.get()).isEqualTo(1);
     assertThat(inProgress.get()).isEqualTo(7);
-    verify(processor, times(1)).authorizePayment(request);
+    verify(processor, times(1)).authorizePayment(eq(request), any(UUID.class));
   }
 
   @Test

@@ -1,15 +1,20 @@
 package com.checkout.payment.gateway.service;
 
+import com.checkout.payment.gateway.enums.ErrorCode;
+import com.checkout.payment.gateway.exception.BankRequestInvalidException;
 import com.checkout.payment.gateway.exception.EventProcessingException;
 import com.checkout.payment.gateway.exception.PaymentRejectedException;
+import com.checkout.payment.gateway.exception.RetryableFailure;
 import com.checkout.payment.gateway.mapper.PaymentResponseFactory;
 import com.checkout.payment.gateway.model.AuthorizationResult;
+import com.checkout.payment.gateway.model.ErrorOutcome;
 import com.checkout.payment.gateway.model.GetPaymentResponse;
 import com.checkout.payment.gateway.model.PaymentRecord;
 import com.checkout.payment.gateway.model.PostPaymentRequest;
 import com.checkout.payment.gateway.model.PostPaymentResponse;
 import com.checkout.payment.gateway.processor.PaymentGatewayProcessor;
 import com.checkout.payment.gateway.repository.IdempotencyRepository;
+import com.checkout.payment.gateway.repository.IdempotencyRepository.Attempt;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
 import com.checkout.payment.gateway.util.CardDataCipher;
 import com.checkout.payment.gateway.util.CardNumberMasker;
@@ -20,15 +25,17 @@ import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 /**
  * Application service: orchestrates validation, bank authorization, persistence of the internal
  * record and mapping it to the public response. Bank details stay in the processor. A supplied
- * Idempotency-Key is reserved in the repository before the bank call, so a retried request either
- * replays the first response or fails fast while the first attempt is still running.
+ * Idempotency-Key is reserved in H2 before the bank call, so a retried request either replays the
+ * first response, resumes a retryable attempt with the same payment id, or fails fast while the
+ * first attempt is still running. The payment id is also the idempotency key sent to the bank.
  *
- * <p>The PAN is encrypted before it reaches the record, so the map holds only ciphertext plus the
+ * <p>The PAN is encrypted before it reaches the record, so H2 holds only ciphertext plus the
  * masked last four. Decryption is intentionally not exposed through the controller — see
  * {@link #getCardNumberForReconciliation(UUID)}.
  */
@@ -83,41 +90,61 @@ public class PaymentGatewayService {
    * real creation — the body is identical either way, only the HTTP semantics differ.
    */
   public PaymentOutcome processPayment(PostPaymentRequest request, String idempotencyKey) {
-    // No key: behaviour is exactly the challenge baseline, every call creates a new payment.
+    // The id exists before the bank call: it is both the stored payment id and the key sent to
+    // the bank. A retried attempt takes the id saved in H2 instead of generating a new one.
+    UUID paymentId = UUID.randomUUID();
+    // No client key: behaviour is exactly the challenge baseline, every call creates a payment.
     if (idempotencyKey == null || idempotencyKey.isBlank()) {
-      return new PaymentOutcome(createPayment(request), false);
+      return new PaymentOutcome(createPayment(request, paymentId), false);
     }
 
     // The fingerprint is computed here but never logged: it is a one-way hash of the six request
     // fields, used only to tell "same retry" from "same key, different body".
     String fingerprint = RequestFingerprinter.fingerprint(request);
-    // Reserve before the bank call. Whoever wins putIfAbsent owns this key for the whole attempt;
-    // a concurrent retry does not wait on a lock and does not reach the bank (it gets a 409).
-    Optional<PostPaymentResponse> replay =
-        idempotencyRepository.reserveOrGet(idempotencyKey, fingerprint);
-    if (replay.isPresent()) {
-      // Already completed earlier: this is a replay, not a new resource.
-      return new PaymentOutcome(replay.get(), true);
+    // The H2 primary key decides ownership atomically. A concurrent retry neither waits nor
+    // reaches the bank; it gets 409 IDEMPOTENCY_KEY_IN_PROGRESS.
+    Attempt attempt = idempotencyRepository.begin(idempotencyKey, fingerprint, paymentId);
+    if (attempt.isReplay()) {
+      return new PaymentOutcome(attempt.replay(), true);
     }
+
+    PostPaymentResponse response;
     try {
-      PostPaymentResponse response = createPayment(request);
-      // Only a completed attempt is cached. Validation failures and bank 400/503 are released in
-      // the catch below, so the client can safely retry with the same key.
-      idempotencyRepository.complete(idempotencyKey, response);
-      return new PaymentOutcome(response, false);
+      response = createPayment(request, attempt.paymentId());
     } catch (RuntimeException ex) {
-      // Failed attempts are not kept: the client can retry with the same key.
-      idempotencyRepository.release(idempotencyKey);
+      // Retryable failures can be resumed with the same payment id; everything else is terminal
+      // and stores its error response so a retry replays it instead of calling the bank again.
+      if (ex instanceof RetryableFailure) {
+        idempotencyRepository.markRetryable(idempotencyKey);
+      } else {
+        idempotencyRepository.fail(idempotencyKey, terminalFailure(ex));
+      }
       throw ex;
     }
+    idempotencyRepository.complete(idempotencyKey, response);
+    return new PaymentOutcome(response, false);
   }
 
   /** The payment body plus whether it came from a completed prior attempt. */
   public record PaymentOutcome(PostPaymentResponse response, boolean replayed) {
   }
 
-  private PostPaymentResponse createPayment(PostPaymentRequest request) {
-    PaymentRecord record = authorizeAndCreateRecord(UUID.randomUUID(), request);
+  /** The error contract a terminal failure will replay for this key. */
+  private ErrorOutcome terminalFailure(RuntimeException ex) {
+    if (ex instanceof PaymentRejectedException) {
+      return new ErrorOutcome(HttpStatus.BAD_REQUEST.value(), ErrorCode.PAYMENT_REJECTED,
+          ex.getMessage());
+    }
+    if (ex instanceof BankRequestInvalidException) {
+      return new ErrorOutcome(HttpStatus.BAD_REQUEST.value(), ErrorCode.BANK_REQUEST_INVALID,
+          ErrorCode.BANK_REQUEST_INVALID.message());
+    }
+    return new ErrorOutcome(HttpStatus.INTERNAL_SERVER_ERROR.value(), ErrorCode.UNEXPECTED_ERROR,
+        ErrorCode.UNEXPECTED_ERROR.message());
+  }
+
+  private PostPaymentResponse createPayment(PostPaymentRequest request, UUID paymentId) {
+    PaymentRecord record = authorizeAndCreateRecord(paymentId, request);
     return responseFactory.toResponse(record);
   }
 
@@ -128,7 +155,7 @@ public class PaymentGatewayService {
       throw new PaymentRejectedException(error.get());
     }
 
-    AuthorizationResult authorization = processor.authorizePayment(request);
+    AuthorizationResult authorization = processor.authorizePayment(request, id);
     // The PAN is encrypted before it enters the record; only the masked last four stays in the
     // clear. CVV is never stored, encrypted or otherwise. Expiry is kept but never logged.
     PaymentRecord record = new PaymentRecord(

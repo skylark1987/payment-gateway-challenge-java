@@ -1,74 +1,176 @@
 package com.checkout.payment.gateway.repository;
 
+import com.checkout.payment.gateway.enums.IdempotencyState;
 import com.checkout.payment.gateway.exception.IdempotencyConflictException;
 import com.checkout.payment.gateway.exception.IdempotencyInProgressException;
+import com.checkout.payment.gateway.exception.ReplayedFailureException;
+import com.checkout.payment.gateway.model.ErrorOutcome;
 import com.checkout.payment.gateway.model.PostPaymentResponse;
-import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.List;
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 /**
- * Stores the lifecycle of an Idempotency-Key: PROCESSING (reserved, no response yet) followed by
- * COMPLETED. {@code putIfAbsent} makes exactly one caller the owner of a key, before any bank call
- * happens, so a concurrent retry can never start a second authorization.
+ * Owns the idempotency columns of the single H2 {@code payments} row.
  *
- * <p>Every branch logs the key so one attempt can be followed with a single grep. The request
- * fingerprint is deliberately not logged: it is derived from the PAN and CVV, and a log line is
- * not a safe place for either.
+ * <p>The unique constraint on {@code idempotency_key} makes the first INSERT the atomic ownership
+ * decision: exactly one caller can reserve a key and reach the bank. The state machine is
+ * {@code PROCESSING -> COMPLETED} on success, {@code PROCESSING -> RETRYABLE -> PROCESSING} on a
+ * transient failure, and {@code PROCESSING -> FAILED} on a terminal failure. A RETRYABLE row keeps
+ * the payment id so a later client retry reuses it as the bank idempotency key. A FAILED row keeps
+ * the original error response so a retry with the same key replays it instead of calling the bank.
+ *
+ * <p>The fingerprint is never logged: it is derived from the PAN and CVV.
  */
 @Repository
 public class IdempotencyRepository {
 
   private static final Logger LOG = LoggerFactory.getLogger(IdempotencyRepository.class);
 
-  private record Reservation(String fingerprint, PostPaymentResponse response) {
-    boolean completed() {
-      return response != null;
+  private final JdbcTemplate jdbc;
+  private final ObjectMapper objectMapper;
+
+  public IdempotencyRepository(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper) {
+    this.jdbc = jdbcTemplate;
+    this.objectMapper = objectMapper;
+  }
+
+  /** Either an owned attempt with its payment id, or a stored response to replay. */
+  public record Attempt(UUID paymentId, PostPaymentResponse replay) {
+    public boolean isReplay() {
+      return replay != null;
     }
   }
 
-  private final ConcurrentHashMap<String, Reservation> reservations = new ConcurrentHashMap<>();
+  private record Row(String fingerprint, IdempotencyState state, UUID paymentId,
+                     String responseJson) {
+  }
 
   /**
-   * Returns the stored response when the key is COMPLETED, or empty when this call owns the new
-   * reservation. A different body or an unfinished earlier attempt is rejected immediately.
+   * Reserves the key for this attempt, or resolves what an earlier attempt left behind. A new key
+   * and a RETRYABLE key both return ownership; COMPLETED replays, FAILED replays the stored error,
+   * PROCESSING and fingerprint mismatches fail fast.
    */
-  public Optional<PostPaymentResponse> reserveOrGet(String key, String fingerprint) {
-    // One atomic operation decides ownership. A containsKey-then-put check would let two threads
-    // both believe they own the key and call the bank twice.
-    Reservation previous = reservations.putIfAbsent(key, new Reservation(fingerprint, null));
-    if (previous == null) {
+  public Attempt begin(String key, String fingerprint, UUID proposedPaymentId) {
+    try {
+      jdbc.update("INSERT INTO payments (id, idempotency_key, request_fingerprint, state)"
+              + " VALUES (?, ?, ?, ?)",
+          proposedPaymentId.toString(), key, fingerprint, IdempotencyState.PROCESSING.name());
       LOG.info("payment.idempotency.reserved key={} state=PROCESSING", key);
-      return Optional.empty();
+      return new Attempt(proposedPaymentId, null);
+    } catch (DuplicateKeyException ex) {
+      return resumeOrReplay(key, fingerprint);
     }
-    // Fingerprint is checked first: a reused key with a different body is a caller error in every
-    // state, including PROCESSING, so it must not be reported as a transient in-progress retry.
-    if (!previous.fingerprint().equals(fingerprint)) {
-      LOG.warn("payment.idempotency.conflict key={} state={}",
-          key, previous.completed() ? "COMPLETED" : "PROCESSING");
+  }
+
+  private Attempt resumeOrReplay(String key, String fingerprint) {
+    Row row = load(key);
+    // A different body is a caller error in every state, including PROCESSING and RETRYABLE.
+    if (!row.fingerprint().equals(fingerprint)) {
+      LOG.warn("payment.idempotency.conflict key={} state={}", key, row.state());
       throw new IdempotencyConflictException();
     }
-    if (!previous.completed()) {
-      LOG.warn("payment.idempotency.in_progress key={} state=PROCESSING", key);
+
+    if (row.state() == IdempotencyState.COMPLETED) {
+      LOG.info("payment.idempotency.replay key={} id={} state=COMPLETED", key, row.paymentId());
+      return new Attempt(row.paymentId(), readResponse(row.responseJson()));
+    }
+    if (row.state() == IdempotencyState.FAILED) {
+      LOG.info("payment.idempotency.replay key={} state=FAILED", key);
+      throw new ReplayedFailureException(readFailure(row.responseJson()));
+    }
+    if (row.state() == IdempotencyState.RETRYABLE) {
+      // Conditional update: if two clients retry at once, only one takes ownership of the row.
+      int updated = jdbc.update("UPDATE payments SET state = ?"
+              + " WHERE idempotency_key = ? AND state = ?",
+          IdempotencyState.PROCESSING.name(), key, IdempotencyState.RETRYABLE.name());
+      if (updated != 1) {
+        LOG.warn("payment.idempotency.in_progress key={} state=RETRYABLE", key);
+        throw new IdempotencyInProgressException();
+      }
+      LOG.info("payment.idempotency.retry key={} id={} state=PROCESSING", key, row.paymentId());
+      return new Attempt(row.paymentId(), null);
+    }
+    LOG.warn("payment.idempotency.in_progress key={} state=PROCESSING", key);
+    throw new IdempotencyInProgressException();
+  }
+
+  private Row load(String key) {
+    List<Row> rows = jdbc.query(
+        "SELECT request_fingerprint, state, id, response_json FROM payments"
+            + " WHERE idempotency_key = ?",
+        (rs, index) -> new Row(rs.getString("request_fingerprint"),
+            IdempotencyState.valueOf(rs.getString("state")),
+            UUID.fromString(rs.getString("id")),
+            rs.getString("response_json")),
+        key);
+    if (rows.isEmpty()) {
+      // The key is no longer bound to an attempt; treat it as a fresh retry.
       throw new IdempotencyInProgressException();
     }
-    LOG.info("payment.idempotency.replay key={} id={} state=COMPLETED",
-        key, previous.response().getId());
-    return Optional.of(previous.response());
+    return rows.get(0);
   }
 
   public void complete(String key, PostPaymentResponse response) {
-    // computeIfPresent, not put: never create a reservation that was never reserved here.
-    reservations.computeIfPresent(key,
-        (id, reservation) -> new Reservation(reservation.fingerprint(), response));
+    String json = writeResponse(response);
+    jdbc.update("UPDATE payments SET state = ?, response_json = ?"
+            + " WHERE idempotency_key = ? AND state = ?",
+        IdempotencyState.COMPLETED.name(), json, key, IdempotencyState.PROCESSING.name());
     LOG.info("payment.idempotency.completed key={} id={} state=COMPLETED", key, response.getId());
   }
 
-  /** Frees the key after a failed attempt so the client can retry with the same key. */
-  public void release(String key) {
-    reservations.remove(key);
-    LOG.info("payment.idempotency.released key={} state=NONE", key);
+  /** Keeps the payment id so a client retry sends the same key to the bank. */
+  public void markRetryable(String key) {
+    jdbc.update("UPDATE payments SET state = ?"
+            + " WHERE idempotency_key = ? AND state = ?",
+        IdempotencyState.RETRYABLE.name(), key, IdempotencyState.PROCESSING.name());
+    LOG.info("payment.idempotency.retryable key={} state=RETRYABLE", key);
+  }
+
+  /** Stores the error response of a terminal failure so a retry can replay it verbatim. */
+  public void fail(String key, ErrorOutcome failure) {
+    jdbc.update("UPDATE payments SET state = ?, response_json = ?"
+            + " WHERE idempotency_key = ? AND state = ?",
+        IdempotencyState.FAILED.name(), writeFailure(failure), key,
+        IdempotencyState.PROCESSING.name());
+    LOG.info("payment.idempotency.failed key={} state=FAILED error={}", key, failure.errorCode());
+  }
+
+  private String writeResponse(PostPaymentResponse response) {
+    try {
+      return objectMapper.writeValueAsString(response);
+    } catch (JsonProcessingException ex) {
+      throw new IllegalStateException("Could not store idempotent response", ex);
+    }
+  }
+
+  private PostPaymentResponse readResponse(String json) {
+    try {
+      return objectMapper.readValue(json, PostPaymentResponse.class);
+    } catch (JsonProcessingException ex) {
+      throw new IllegalStateException("Could not restore idempotent response", ex);
+    }
+  }
+
+  private String writeFailure(ErrorOutcome failure) {
+    try {
+      return objectMapper.writeValueAsString(failure);
+    } catch (JsonProcessingException ex) {
+      throw new IllegalStateException("Could not store idempotent failure", ex);
+    }
+  }
+
+  private ErrorOutcome readFailure(String json) {
+    try {
+      return objectMapper.readValue(json, ErrorOutcome.class);
+    } catch (JsonProcessingException ex) {
+      throw new IllegalStateException("Could not restore idempotent failure", ex);
+    }
   }
 }

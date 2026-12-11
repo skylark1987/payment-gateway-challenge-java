@@ -16,9 +16,11 @@ flowchart TD
     Service --> Validator["PaymentRequestValidator<br/>ordered small rules"]
     Service --> Processor["PaymentGatewayProcessor<br/>bank interaction"]
     Processor --> HttpClient["HttpBankClient<br/>timeouts, 400/503 mapping"]
-    HttpClient -->|"POST /payments"| Bank["Bank simulator :8080"]
-    Service --> Repository["PaymentsRepository<br/>in-memory ConcurrentHashMap"]
-    Service --> Idempotency["IdempotencyRepository<br/>PROCESSING → COMPLETED"]
+    HttpClient -->|"POST /payments + Idempotency-Key = payment id"| Bank["Bank simulator :8080"]
+    Service --> Repository["PaymentsRepository<br/>payment columns"]
+    Service --> Idempotency["IdempotencyRepository<br/>idempotency columns<br/>PROCESSING → COMPLETED / RETRYABLE / FAILED"]
+    Repository --> Payments[("payments table<br/>embedded H2")]
+    Idempotency --> Payments
     Service --> Factory["PaymentResponseFactory<br/>masked public DTO"]
     Aspect["PaymentMetricsAspect<br/>outcome/error counters + span tags"] -.-> Service
     Auto["Spring Boot auto<br/>http.server/client.requests, JVM, traces"] -.-> Security
@@ -54,8 +56,8 @@ sequenceDiagram
             Service-->>Client: 400 PAYMENT_REJECTED (bank not called)
         else validation passes
             Validator-->>Service: ok
-            Service->>Processor: authorizePayment(request)
-            Processor->>Bank: POST /payments in snake_case JSON
+            Service->>Processor: authorizePayment(request, paymentId)
+            Processor->>Bank: POST /payments + Idempotency-Key = paymentId
             alt bank answers 200
                 Bank-->>Processor: authorized true or false
                 Processor-->>Service: AuthorizationResult with status and auth code
@@ -63,11 +65,21 @@ sequenceDiagram
                 Note over Service: complete the reserved key with the response
                 Service-->>Controller: PostPaymentResponse (create) / GetPaymentResponse (read)
                 Controller-->>Client: 201 Created with Location, id, status and masked last four
-            else bank answers 400 or 503
+            else bank answers 503 (retryable)
                 Bank-->>Processor: error response
-                Processor-->>Service: BankException
-                Note over Service: nothing cached, safe to retry with the same key
-                Service-->>Client: 400 BANK_REQUEST_INVALID / 503 BANK_UNAVAILABLE
+                Processor-->>Service: BankUnavailableException
+                Note over Service: H2 row becomes RETRYABLE, payment id is kept
+                Service-->>Client: 503 BANK_UNAVAILABLE
+                Client->>Service: retry with same Idempotency-Key + body
+                Note over Service: RETRYABLE → PROCESSING, same payment id sent to bank
+            else bank answers 400 (terminal)
+                Bank-->>Processor: error response
+                Processor-->>Service: BankRequestInvalidException
+                Note over Service: H2 row becomes FAILED with the error response stored
+                Service-->>Client: 400 BANK_REQUEST_INVALID
+                Client->>Service: retry with same Idempotency-Key + body
+                Note over Service: FAILED replays the stored error; bank is not called
+                Service-->>Client: same 400 error
             end
         end
     end
@@ -170,11 +182,13 @@ Request:
 }
 ```
 
-The `Location` header points at the created resource (only on `201`). An optional `Idempotency-Key` header makes retries safe: generate one key per shopper attempt (for example an order id), and a repeated request returns the first response verbatim — same id, same status — with `200 OK` instead of `201`, because nothing new was created; there is no `Location` on a replay. Requests without the header still create a new payment each time. Only successful responses are cached, so a `503` can be retried with the same key.
+The `Location` header points at the created resource (only on `201`). An optional `Idempotency-Key` header makes retries safe: generate one key per shopper attempt (for example an order id), and a repeated request returns the first response verbatim — same id, same status — with `200 OK` instead of `201`, because nothing new was created; there is no `Location` on a replay. Requests without the header still create a new payment each time.
 
-The key is **reserved in `IdempotencyRepository` before the bank call**, with state `PROCESSING → COMPLETED`. A retry while the first attempt is still running gets `409 IDEMPOTENCY_KEY_IN_PROGRESS` (do not hold a thread waiting on the bank); a retry after completion gets the first response with `200 OK` (the service carries a `replayed` flag to the controller so it can pick 200 vs 201). A failed attempt releases the key so the same key can be retried. The service also stores a SHA-256 fingerprint of the six request fields: reusing a key with a different body returns `409 IDEMPOTENCY_KEY_CONFLICT`. The raw PAN is never stored (only AES-GCM ciphertext) and CVV is never stored at all; the hash is only a conflict check, not a security control. The repository is in-memory, so it is per-process and lost on restart. See ADR-0005.
+The payment id is generated **before** the bank call and sent as the bank's `Idempotency-Key` header on every authorization. A retry therefore reuses both the gateway payment id and the acquirer key, so even a bank that processed the first request but whose response was lost cannot authorize twice.
 
-`status` is `Authorized` or `Declined` for terminal results. An invalid merchant request is `Rejected` at the gateway boundary: no id is stored, the bank is never called, and the client gets `400` with `PAYMENT_REJECTED`. The bank's `authorization_code` is stored in the internal `PaymentRecord` but is deliberately absent from this response.
+The key is **reserved in embedded H2 before the bank call**, in the same `payments` row that later holds the payment result. `IdempotencyRepository` persists a small state machine: `PROCESSING → COMPLETED` on success; `PROCESSING → RETRYABLE → PROCESSING` on a retryable failure (any exception implementing `RetryableFailure`, currently `BankUnavailableException`). The `RETRYABLE` row keeps the original payment id and the SHA-256 request fingerprint. A retry with the same key and body resumes the attempt, reusing that id and calling the bank with the same idempotency key; once it succeeds the row is `COMPLETED` and later retries replay the stored response with `200 OK` (the service carries a `replayed` flag to the controller so it can pick 200 vs 201). Non-retryable failures (validation, bank `400`, unexpected errors) move the row to `FAILED` and store the original error response; a later retry with the same key and body replays that exact status and error body without calling the bank. A retry while the first attempt is still `PROCESSING` gets `409 IDEMPOTENCY_KEY_IN_PROGRESS` immediately instead of blocking a thread. Reusing a key with a different body gives `409 IDEMPOTENCY_KEY_CONFLICT` in any state. The raw PAN is never stored (only AES-GCM ciphertext) and CVV is never stored at all; the hash is only a conflict check, not a security control. H2 is embedded and in-memory, so state is per-process and lost on restart. See ADR-0005.
+
+`status` is `Authorized` or `Declined` for terminal results. An invalid merchant request is rejected at the gateway boundary: no payment record is stored, the bank is never called, and the client gets `400` with `PAYMENT_REJECTED` (replayed for later retries with the same key). The bank's `authorization_code` is stored in the internal `PaymentRecord` but is deliberately absent from this response.
 
 ### `GET /payment/{id}`
 
@@ -207,14 +221,14 @@ HTTP request
        -> JwtDecoder                           (signature + exp via JWK set)
   -> PaymentGatewayController                  (HTTP mapping only)
   -> PaymentGatewayService                     (use-case orchestration)
-       -> IdempotencyRepository                 (reserve key, PROCESSING -> COMPLETED)
+       -> IdempotencyRepository                 (same payments row: PROCESSING -> COMPLETED / RETRYABLE / FAILED)
        -> PaymentRequestValidator              (composite of small rules)
        -> PaymentGatewayProcessor              (all bank interaction)
             -> PaymentRequestMapper            (DTO -> bank wire format)
-            -> BankClient / HttpBankClient     (port / HTTP adapter)
+            -> BankClient / HttpBankClient     (port / HTTP adapter, Idempotency-Key = payment id)
             -> AuthorizationResult             (status + authorization_code)
        -> PaymentRecord                        (internal model with authorization code)
-  -> PaymentsRepository                       (id lookup, stores PaymentRecord in memory)
+  -> PaymentsRepository                       (same payments row: id lookup, stores PaymentRecord)
   -> PaymentResponseFactory                    (PaymentRecord -> public response, no auth code)
   -> CommonExceptionHandler + ErrorCode        (one error contract)
 
@@ -231,17 +245,17 @@ Design principles used in the interview walkthrough:
 
 - **SRP**: one reason to change per class — orchestration, validation, bank interaction, storage, error mapping and observability are separate.
 - **OCP**: add a validation rule by implementing `PaymentValidationRule` and registering a bean; new statuses and exception types are tag values, not new counter fields; new service classes are instrumented automatically.
-- **DIP / ports and adapters**: high-level code depends on interfaces where a real boundary exists (`BankClient`, `Clock`), all constructor-injected. Storage is a concrete in-memory class and Micrometer's `MeterRegistry` is used directly because the challenge allows a single metrics backend.
+- **DIP / ports and adapters**: high-level code depends on interfaces where a real boundary exists (`BankClient`, `Clock`), all constructor-injected. Storage is concrete repositories backed by embedded H2 and Micrometer's `MeterRegistry` is used directly because the challenge allows a single metrics backend.
 - **KISS / YAGNI**: no resolver bean for a one-line status mapping, no unused derived APIs, no abstraction added for a hypothetical second acquirer or Luhn check. The template's `PostPaymentRequest` and `GetPaymentResponse` remain in use; only genuinely dead code (`PaymentStatus.PROCESSING`, the redundant `ErrorCode.errorCode` field) was removed.
 - **Explicit over implicit**: typed `BankProperties` / `PaymentProperties` instead of string `@Value`s; currency normalization in one place; HTTP status chosen in the handler, not hidden in `ErrorCode`.
 
-**Concurrency.** The controller, validator, processor and service are stateless singletons. The only mutable state is two `ConcurrentHashMap`s: payments by id and idempotency reservations by key. `IdempotencyRepository.reserveOrGet` uses `putIfAbsent` **before** any bank call, so exactly one concurrent request owns a key and starts the authorization; the others get `409 IDEMPOTENCY_KEY_IN_PROGRESS` immediately instead of blocking a thread or calling the bank (asserted by an 8-thread test with a deliberately slow bank). Different keys never contend. Failed attempts release the key. `PaymentRecord` is immutable and `RestTemplate` is thread-safe; no shared date formats or buffers are used. This holds for one JVM; a multi-instance deployment needs the reservations in a shared store with an atomic `INSERT ... ON CONFLICT` (and a lease/TTL for stuck `PROCESSING` rows), otherwise retries routed to different instances can still double-authorize.
+**Concurrency.** The controller, validator, processor and service are stateless singletons. All persistent state is one embedded H2 table, `payments`: the payment id is its primary key and the optional client key is a unique column. `IdempotencyRepository.begin` inserts the row with that unique key **before** any bank call, so exactly one concurrent request owns a key and starts the authorization; the others get `409 IDEMPOTENCY_KEY_IN_PROGRESS` immediately instead of blocking a thread or calling the bank (asserted by an 8-thread test with a deliberately slow bank). The `RETRYABLE → PROCESSING` transition is a conditional `UPDATE ... WHERE state = 'RETRYABLE'`, so two clients retrying at once still have a single owner. Different keys do not contend. Non-retryable failures move the row to `FAILED` and keep the error response; retryable ones keep the payment id for the next attempt. `PaymentRecord` is immutable, `PaymentsRepository.add` is an id-based `MERGE` that lists only payment columns so it cannot overwrite the idempotency state, and `RestTemplate` is thread-safe. H2 is embedded here, so this holds for one JVM; a multi-instance deployment needs a shared table (the same unique insert and conditional updates work there) plus a lease/TTL for stuck `PROCESSING` rows.
 
 ## 5. Security and data handling
 
 - Every `/payment*` call is authenticated with an OAuth2 JWT validated locally against the configured JWK set, so there is no per-request introspection call. No custom claim is required and the token is never logged.
 - The gateway does not store caller identity on the `PaymentRecord`; the payment id is the only lookup key.
-- The PAN is stored only as AES-256-GCM ciphertext in `PaymentRecord.encryptedCardNumber` (a fresh 12-byte nonce per encryption, nonce prepended to the ciphertext, 128-bit auth tag). Responses and normal reads use only `cardNumberLastFour`, so no decryption happens on the API path. `CardDataCipher` is in `util`; the key comes from `PAYMENT_CARD_ENCRYPTION_KEY` with a dev-only default — production must set it.
+- The PAN is stored in H2 only as AES-256-GCM ciphertext in `payments.encrypted_card_number` (a fresh 12-byte nonce per encryption, nonce prepended to the ciphertext, 128-bit auth tag). Responses and normal reads use only `cardNumberLastFour`, so no decryption happens on the API path. `CardDataCipher` is in `util`; the key comes from `PAYMENT_CARD_ENCRYPTION_KEY` with a dev-only default — production must set it.
 - CVV is never stored, encrypted or otherwise: PCI DSS forbids retaining sensitive authentication data after authorization. It is used only for the bank call and discarded.
 - `PaymentGatewayService.getCardNumberForReconciliation(id)` restores the PAN from ciphertext for back-office/dispute use. It is deliberately **not** mapped to an endpoint; a real deployment would audit it and gate it behind a separate role. See ADR-0006.
 - The bank's `authorization_code` is kept in the internal `PaymentRecord` for reconciliation, but neither endpoint returns it.
@@ -257,7 +271,7 @@ Observability is split into three complementary signals, as it should be: **logs
 
 - No custom filter: the tracing bridge writes `traceId` and `spanId` into MDC, and `logging.pattern.level` prints them on every line: `%5p [traceId=%X{traceId:-},spanId=%X{spanId:-}]`.
 - Grep by `traceId` to follow one request; the same id is propagated to the bank and shown in Jaeger.
-- Business events use a stable `event key=value` shape so they can be searched, not just read: `payment.idempotency.reserved`, `.replay`, `.completed`, `.released` (info) and `.conflict`, `.in_progress` (warn), each with `key`/`id`/`state`; plus `payment.processed`, `payment.rejected`. Every idempotency branch logs the key, so grep by key to replay a whole attempt. The fingerprint is never logged because it is derived from PAN/CVV.
+- Business events use a stable `event key=value` shape so they can be searched, not just read: `payment.idempotency.reserved`, `.replay`, `.completed`, `.retry`, `.retryable`, `.failed` (info) and `.conflict`, `.in_progress` (warn), each with `key`/`id`/`state`; plus `payment.processed`, `payment.rejected`. Every idempotency branch logs the key, so grep by key to replay a whole attempt. The fingerprint is never logged because it is derived from PAN/CVV.
 - Deliberately absent from logs: full PAN, CVV, expiry, `authorization_code`. `payment.processed` carries only id, status, currency, amount and a masked last four; expiry is stored in `PaymentRecord` for reconciliation but is cardholder data with no troubleshooting value, so it is never printed.
 
 **Tracing**
@@ -292,13 +306,15 @@ MDC uses `ThreadLocal`; asynchronous dispatch would require explicit context pro
 
 ## 7. Tests
 
-`./gradlew test` runs **78 tests in 11 suites** (77 active plus one skipped documentation snapshot generator), all passing, with no Docker dependency:
+`./gradlew test` runs **89 tests in 13 suites** (88 active plus one skipped documentation snapshot generator), all passing, with no Docker dependency:
 
-- `PaymentGatewayControllerTest`: HTTP contract, wire format, error codes, bank 400/503 split, masked responses, authorization code stored internally but never exposed, and idempotency (same key replays the first id, different body or a still-running attempt gets `409`, different/missing keys create new payments, a failed bank call releases the key).
-- `HttpBankClientTest` (`MockRestServiceServer`): exact bank request JSON and HTTP-to-exception mapping.
-- `PaymentGatewayProcessorTest`: request translation, authorization/decline mapping, authorization code propagation, failure propagation.
+- `PaymentGatewayControllerTest`: HTTP contract, wire format, error codes, bank 400/503 split, masked responses, authorization code stored internally but never exposed, the bank `Idempotency-Key` header, and idempotency (same key replays the first id, different body or a still-running attempt gets `409`, different/missing keys create new payments, a retryable bank failure reuses the payment id, and a terminal bank error is replayed on retry without another bank call).
+- `BankClientTest` (`MockRestServiceServer`): exact bank request JSON, the `Idempotency-Key` header, and HTTP-to-exception mapping.
+- `PaymentGatewayProcessorTest`: request translation, bank idempotency key propagation, authorization/decline mapping, failure propagation.
 - Rule and validator tests: all field boundaries, including fixed-clock expiry tests.
-- `PaymentGatewayServiceTest`: orchestration with mocked collaborators, record-to-response mapping on both endpoints, one bank call per distinct idempotency key, conflict detection, release-on-failure, and eight concurrent requests with one key producing one bank call plus seven `IDEMPOTENCY_KEY_IN_PROGRESS` rejections; verifies the PAN is stored as ciphertext and round-trips through reconciliation.
+- `PaymentGatewayServiceTest`: orchestration with mocked collaborators and real H2 state, record-to-response mapping on both endpoints, one bank call per distinct idempotency key, conflict detection, `RETRYABLE` vs `FAILED` outcomes with the error response replayed, payment-id reuse on retry, and eight concurrent requests with one key producing one bank call plus seven `IDEMPOTENCY_KEY_IN_PROGRESS` rejections; verifies the PAN is stored as ciphertext and round-trips through reconciliation.
+- `IdempotencyRepositoryTest`: PROCESSING/RETRYABLE/COMPLETED/FAILED transitions in H2, success and failure response restoration, conflict/in-progress rejection, two concurrent retries competing for one RETRYABLE key, and the shared-row invariant (writing payment columns keeps the reservation).
+- `PaymentsRepositoryTest`: full payment record round trip in H2, including the encrypted PAN field, unknown ids and id-based replacement.
 - `CardDataCipherTest`: AES-GCM round trip, unique nonce per encryption, tamper detection, wrong-key rejection, and AES-256 key-length validation.
 - `PaymentMetricsAspectTest`: service-layer outcome counter (creation only), all-error counter by exception type, and span tags (`payment.id`, `payment.status`, `processor.error`, `payment.error`), asserted against a `SimpleMeterRegistry` without an AOP proxy.
 - `SecurityIntegrationTest`: missing/invalid tokens return 401 before the bank call, `payment_write` is required to create a payment, `payment_read` to read one, and a token without the required role gets 403 without calling the bank.
@@ -312,4 +328,4 @@ MDC uses `ThreadLocal`; asynchronous dispatch would require explicit context pro
   ```
 
   The file is written from the running Spring context; do not edit it by hand. The live equivalents are `/v3/api-docs` and `/swagger-ui/index.html`.
-- [`docs/adr/`](docs/adr/) — five short architecture decision records covering authentication, storage, observability, validation, and the API status code with idempotency. Add a new record when a non-obvious choice is made.
+- [`docs/adr/`](docs/adr/) — six short architecture decision records covering authentication, storage, observability, validation, and the API status code with idempotency. Add a new record when a non-obvious choice is made.

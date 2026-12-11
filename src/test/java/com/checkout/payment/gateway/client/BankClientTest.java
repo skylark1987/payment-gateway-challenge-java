@@ -3,6 +3,7 @@ package com.checkout.payment.gateway.client;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.content;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withException;
@@ -27,6 +28,7 @@ import org.springframework.web.client.RestTemplate;
 class BankClientTest {
 
   private static final String BANK_URL = "http://localhost:8080";
+  private static final String PAYMENT_ID = "8a2e5f14-8b1e-4a0c-a3d5-0f7c1c9b6f11";
 
   private RestTemplate restTemplate;
   private MockRestServiceServer server;
@@ -44,6 +46,7 @@ class BankClientTest {
   void sendsBankWireFormatAndMapsAuthorization() {
     server.expect(requestTo(BANK_URL + "/payments"))
         .andExpect(method(HttpMethod.POST))
+        .andExpect(header("Idempotency-Key", PAYMENT_ID))
         .andExpect(content().json("""
             {
               "card_number": "2222405343248877",
@@ -57,7 +60,7 @@ class BankClientTest {
             {"authorized": true, "authorization_code": "auth-123"}
             """, MediaType.APPLICATION_JSON));
 
-    BankPaymentResponse response = bankClient.authorize(request());
+    BankPaymentResponse response = bankClient.authorize(request(), PAYMENT_ID);
 
     assertThat(response.authorized()).isTrue();
     assertThat(response.authorizationCode()).isEqualTo("auth-123");
@@ -71,7 +74,7 @@ class BankClientTest {
             {"authorized": false, "authorization_code": ""}
             """, MediaType.APPLICATION_JSON));
 
-    assertThat(bankClient.authorize(request()).authorized()).isFalse();
+    assertThat(bankClient.authorize(request(), PAYMENT_ID).authorized()).isFalse();
     server.verify();
   }
 
@@ -80,7 +83,7 @@ class BankClientTest {
     server.expect(requestTo(BANK_URL + "/payments"))
         .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
 
-    assertThatThrownBy(() -> bankClient.authorize(request()))
+    assertThatThrownBy(() -> bankClient.authorize(request(), PAYMENT_ID))
         .isInstanceOf(BankUnavailableException.class);
     server.verify();
   }
@@ -90,7 +93,7 @@ class BankClientTest {
     server.expect(requestTo(BANK_URL + "/payments"))
         .andRespond(withStatus(HttpStatus.BAD_REQUEST));
 
-    assertThatThrownBy(() -> bankClient.authorize(request()))
+    assertThatThrownBy(() -> bankClient.authorize(request(), PAYMENT_ID))
         .isInstanceOf(BankRequestInvalidException.class);
     server.verify();
   }
@@ -100,7 +103,7 @@ class BankClientTest {
     server.expect(requestTo(BANK_URL + "/payments"))
         .andRespond(withException(new IOException("connection refused")));
 
-    assertThatThrownBy(() -> bankClient.authorize(request()))
+    assertThatThrownBy(() -> bankClient.authorize(request(), PAYMENT_ID))
         .isInstanceOf(BankUnavailableException.class);
     server.verify();
   }

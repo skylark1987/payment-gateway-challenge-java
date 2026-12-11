@@ -1,5 +1,6 @@
 package com.checkout.payment.gateway.enums;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonValue;
 
 /**
@@ -31,5 +32,16 @@ public enum PaymentStatus {
   @JsonValue
   public String getName() {
     return this.name;
+  }
+
+  /** Reads the wire value back when an idempotent response is restored from H2. */
+  @JsonCreator
+  public static PaymentStatus fromName(String value) {
+    for (PaymentStatus status : values()) {
+      if (status.name.equalsIgnoreCase(value)) {
+        return status;
+      }
+    }
+    throw new IllegalArgumentException("Unknown payment status: " + value);
   }
 }

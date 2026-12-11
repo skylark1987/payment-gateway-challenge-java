@@ -1,29 +1,65 @@
 package com.checkout.payment.gateway.repository;
 
+import com.checkout.payment.gateway.enums.PaymentStatus;
 import com.checkout.payment.gateway.model.PaymentRecord;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 /**
- * In-memory payment storage, as allowed by the challenge.
+ * Owns the payment columns of the single H2 {@code payments} row, keyed by the payment id generated
+ * before the bank call.
  *
- * <p>A {@link ConcurrentHashMap} keyed by immutable payment id makes concurrent reads and writes
- * safe without locking the whole repository. Swapping this for a database is a drop-in change at
- * the service boundary; note that idempotency state lives in a separate repository and would move
- * to the same database if the gateway ever ran on more than one instance.
+ * <p>The same row also carries the idempotency state managed by {@link IdempotencyRepository};
+ * {@code MERGE} lists only payment columns so a retryable attempt keeps its state and fingerprint.
+ * The PAN is already AES-GCM ciphertext in {@link PaymentRecord} and is stored as-is, while CVV
+ * never reaches this layer. Status uses the same wire name as the public API.
  */
 @Repository
 public class PaymentsRepository {
 
-  private final ConcurrentHashMap<UUID, PaymentRecord> payments = new ConcurrentHashMap<>();
+  private final JdbcTemplate jdbc;
 
+  public PaymentsRepository(JdbcTemplate jdbc) {
+    this.jdbc = jdbc;
+  }
+
+  /** Inserts or replaces a record by id, preserving the previous map's put semantics. */
   public void add(PaymentRecord payment) {
-    payments.put(payment.id(), payment);
+    jdbc.update("""
+        MERGE INTO payments (id, status, authorization_code, card_number_last_four,
+            encrypted_card_number, expiry_month, expiry_year, currency, amount)
+        KEY (id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        payment.id().toString(),
+        payment.status().getName(),
+        payment.authorizationCode(),
+        payment.cardNumberLastFour(),
+        payment.encryptedCardNumber(),
+        payment.expiryMonth(),
+        payment.expiryYear(),
+        payment.currency(),
+        payment.amount());
   }
 
   public Optional<PaymentRecord> get(UUID id) {
-    return Optional.ofNullable(payments.get(id));
+    List<PaymentRecord> records = jdbc.query("""
+        SELECT id, status, authorization_code, card_number_last_four, encrypted_card_number,
+               expiry_month, expiry_year, currency, amount
+        FROM payments WHERE id = ? AND status IS NOT NULL
+        """, (rs, rowNum) -> new PaymentRecord(
+        UUID.fromString(rs.getString("id")),
+        PaymentStatus.fromName(rs.getString("status")),
+        rs.getString("authorization_code"),
+        rs.getInt("card_number_last_four"),
+        rs.getString("encrypted_card_number"),
+        rs.getInt("expiry_month"),
+        rs.getInt("expiry_year"),
+        rs.getString("currency"),
+        rs.getInt("amount")), id.toString());
+    return records.stream().findFirst();
   }
 }
