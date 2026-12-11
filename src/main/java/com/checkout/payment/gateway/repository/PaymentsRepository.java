@@ -29,7 +29,7 @@ public class PaymentsRepository {
   /** Inserts or replaces a record by id, preserving the previous map's put semantics. */
   public void add(PaymentRecord payment) {
     jdbc.update("""
-        MERGE INTO payments (id, status, authorization_code, card_number_last_four,
+        MERGE INTO payments (id, payment_status, authorization_code, card_number_last_four,
             encrypted_card_number, expiry_month, expiry_year, currency, amount)
         KEY (id)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -47,12 +47,12 @@ public class PaymentsRepository {
 
   public Optional<PaymentRecord> get(UUID id) {
     List<PaymentRecord> records = jdbc.query("""
-        SELECT id, status, authorization_code, card_number_last_four, encrypted_card_number,
+        SELECT id, payment_status, authorization_code, card_number_last_four, encrypted_card_number,
                expiry_month, expiry_year, currency, amount
-        FROM payments WHERE id = ? AND status IS NOT NULL
+        FROM payments WHERE id = ? AND payment_status IS NOT NULL
         """, (rs, rowNum) -> new PaymentRecord(
         UUID.fromString(rs.getString("id")),
-        PaymentStatus.fromName(rs.getString("status")),
+        PaymentStatus.fromName(rs.getString("payment_status")),
         rs.getString("authorization_code"),
         rs.getInt("card_number_last_four"),
         rs.getString("encrypted_card_number"),

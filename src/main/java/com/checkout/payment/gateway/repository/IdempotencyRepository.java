@@ -48,7 +48,7 @@ public class IdempotencyRepository {
     }
   }
 
-  private record Row(String fingerprint, IdempotencyState state, UUID paymentId,
+  private record Row(String fingerprint, IdempotencyState idempotencyState, UUID paymentId,
                      String responseJson) {
   }
 
@@ -59,10 +59,10 @@ public class IdempotencyRepository {
    */
   public Attempt begin(String key, String fingerprint, UUID proposedPaymentId) {
     try {
-      jdbc.update("INSERT INTO payments (id, idempotency_key, request_fingerprint, state)"
+      jdbc.update("INSERT INTO payments (id, idempotency_key, request_fingerprint, idempotency_state)"
               + " VALUES (?, ?, ?, ?)",
           proposedPaymentId.toString(), key, fingerprint, IdempotencyState.PROCESSING.name());
-      LOG.info("payment.idempotency.reserved key={} state=PROCESSING", key);
+      LOG.info("payment.idempotency.reserved key={} idempotency_state=PROCESSING", key);
       return new Attempt(proposedPaymentId, null);
     } catch (DuplicateKeyException ex) {
       return resumeOrReplay(key, fingerprint);
@@ -73,40 +73,40 @@ public class IdempotencyRepository {
     Row row = load(key);
     // A different body is a caller error in every state, including PROCESSING and RETRYABLE.
     if (!row.fingerprint().equals(fingerprint)) {
-      LOG.warn("payment.idempotency.conflict key={} state={}", key, row.state());
+      LOG.warn("payment.idempotency.conflict key={} idempotency_state={}", key, row.idempotencyState());
       throw new IdempotencyConflictException();
     }
 
-    if (row.state() == IdempotencyState.COMPLETED) {
-      LOG.info("payment.idempotency.replay key={} id={} state=COMPLETED", key, row.paymentId());
+    if (row.idempotencyState() == IdempotencyState.COMPLETED) {
+      LOG.info("payment.idempotency.replay key={} id={} idempotency_state=COMPLETED", key, row.paymentId());
       return new Attempt(row.paymentId(), readResponse(row.responseJson()));
     }
-    if (row.state() == IdempotencyState.FAILED) {
-      LOG.info("payment.idempotency.replay key={} state=FAILED", key);
+    if (row.idempotencyState() == IdempotencyState.FAILED) {
+      LOG.info("payment.idempotency.replay key={} idempotency_state=FAILED", key);
       throw new ReplayedFailureException(readFailure(row.responseJson()));
     }
-    if (row.state() == IdempotencyState.RETRYABLE) {
+    if (row.idempotencyState() == IdempotencyState.RETRYABLE) {
       // Conditional update: if two clients retry at once, only one takes ownership of the row.
-      int updated = jdbc.update("UPDATE payments SET state = ?"
-              + " WHERE idempotency_key = ? AND state = ?",
+      int updated = jdbc.update("UPDATE payments SET idempotency_state = ?"
+              + " WHERE idempotency_key = ? AND idempotency_state = ?",
           IdempotencyState.PROCESSING.name(), key, IdempotencyState.RETRYABLE.name());
       if (updated != 1) {
-        LOG.warn("payment.idempotency.in_progress key={} state=RETRYABLE", key);
+        LOG.warn("payment.idempotency.in_progress key={} idempotency_state=RETRYABLE", key);
         throw new IdempotencyInProgressException();
       }
-      LOG.info("payment.idempotency.retry key={} id={} state=PROCESSING", key, row.paymentId());
+      LOG.info("payment.idempotency.retry key={} id={} idempotency_state=PROCESSING", key, row.paymentId());
       return new Attempt(row.paymentId(), null);
     }
-    LOG.warn("payment.idempotency.in_progress key={} state=PROCESSING", key);
+    LOG.warn("payment.idempotency.in_progress key={} idempotency_state=PROCESSING", key);
     throw new IdempotencyInProgressException();
   }
 
   private Row load(String key) {
     List<Row> rows = jdbc.query(
-        "SELECT request_fingerprint, state, id, response_json FROM payments"
+        "SELECT request_fingerprint, idempotency_state, id, response_json FROM payments"
             + " WHERE idempotency_key = ?",
         (rs, index) -> new Row(rs.getString("request_fingerprint"),
-            IdempotencyState.valueOf(rs.getString("state")),
+            IdempotencyState.valueOf(rs.getString("idempotency_state")),
             UUID.fromString(rs.getString("id")),
             rs.getString("response_json")),
         key);
@@ -119,27 +119,27 @@ public class IdempotencyRepository {
 
   public void complete(String key, PostPaymentResponse response) {
     String json = writeResponse(response);
-    jdbc.update("UPDATE payments SET state = ?, response_json = ?"
-            + " WHERE idempotency_key = ? AND state = ?",
+    jdbc.update("UPDATE payments SET idempotency_state = ?, response_json = ?"
+            + " WHERE idempotency_key = ? AND idempotency_state = ?",
         IdempotencyState.COMPLETED.name(), json, key, IdempotencyState.PROCESSING.name());
-    LOG.info("payment.idempotency.completed key={} id={} state=COMPLETED", key, response.getId());
+    LOG.info("payment.idempotency.completed key={} id={} idempotency_state=COMPLETED", key, response.getId());
   }
 
   /** Keeps the payment id so a client retry sends the same key to the bank. */
   public void markRetryable(String key) {
-    jdbc.update("UPDATE payments SET state = ?"
-            + " WHERE idempotency_key = ? AND state = ?",
+    jdbc.update("UPDATE payments SET idempotency_state = ?"
+            + " WHERE idempotency_key = ? AND idempotency_state = ?",
         IdempotencyState.RETRYABLE.name(), key, IdempotencyState.PROCESSING.name());
-    LOG.info("payment.idempotency.retryable key={} state=RETRYABLE", key);
+    LOG.info("payment.idempotency.retryable key={} idempotency_state=RETRYABLE", key);
   }
 
   /** Stores the error response of a terminal failure so a retry can replay it verbatim. */
   public void fail(String key, ErrorOutcome failure) {
-    jdbc.update("UPDATE payments SET state = ?, response_json = ?"
-            + " WHERE idempotency_key = ? AND state = ?",
+    jdbc.update("UPDATE payments SET idempotency_state = ?, response_json = ?"
+            + " WHERE idempotency_key = ? AND idempotency_state = ?",
         IdempotencyState.FAILED.name(), writeFailure(failure), key,
         IdempotencyState.PROCESSING.name());
-    LOG.info("payment.idempotency.failed key={} state=FAILED error={}", key, failure.errorCode());
+    LOG.info("payment.idempotency.failed key={} idempotency_state=FAILED error={}", key, failure.errorCode());
   }
 
   private String writeResponse(PostPaymentResponse response) {

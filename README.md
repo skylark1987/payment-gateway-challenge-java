@@ -271,7 +271,7 @@ Observability is split into three complementary signals, as it should be: **logs
 
 - No custom filter: the tracing bridge writes `traceId` and `spanId` into MDC, and `logging.pattern.level` prints them on every line: `%5p [traceId=%X{traceId:-},spanId=%X{spanId:-}]`.
 - Grep by `traceId` to follow one request; the same id is propagated to the bank and shown in Jaeger.
-- Business events use a stable `event key=value` shape so they can be searched, not just read: `payment.idempotency.reserved`, `.replay`, `.completed`, `.retry`, `.retryable`, `.failed` (info) and `.conflict`, `.in_progress` (warn), each with `key`/`id`/`state`; plus `payment.processed`, `payment.rejected`. Every idempotency branch logs the key, so grep by key to replay a whole attempt. The fingerprint is never logged because it is derived from PAN/CVV.
+- Business events use a stable `event key=value` shape so they can be searched, not just read: `payment.idempotency.reserved`, `.replay`, `.completed`, `.retry`, `.retryable`, `.failed` (info) and `.conflict`, `.in_progress` (warn), each with `key`/`id`/`idempotency_state`; plus `payment.processed`, `payment.rejected`. Every idempotency branch logs the key, so grep by key to replay a whole attempt. The fingerprint is never logged because it is derived from PAN/CVV.
 - Deliberately absent from logs: full PAN, CVV, expiry, `authorization_code`. `payment.processed` carries only id, status, currency, amount and a masked last four; expiry is stored in `PaymentRecord` for reconciliation but is cardholder data with no troubleshooting value, so it is never printed.
 
 **Tracing**
