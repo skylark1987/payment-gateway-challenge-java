@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -21,12 +22,14 @@ import com.checkout.payment.gateway.client.BankClient;
 import com.checkout.payment.gateway.enums.PaymentStatus;
 import com.checkout.payment.gateway.exception.BankRequestInvalidException;
 import com.checkout.payment.gateway.exception.BankUnavailableException;
-import com.checkout.payment.gateway.model.BankPaymentRequest;
-import com.checkout.payment.gateway.model.BankPaymentResponse;
+import com.checkout.payment.gateway.bank.model.BankPaymentRequest;
+import com.checkout.payment.gateway.bank.model.BankPaymentResponse;
 import com.checkout.payment.gateway.model.PaymentRecord;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
+import com.checkout.payment.gateway.processor.PaymentGatewayProcessor;
 import com.checkout.payment.gateway.util.CardDataCipher;
 import com.jayway.jsonpath.JsonPath;
+import java.time.Instant;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -34,6 +37,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -64,26 +68,42 @@ class PaymentGatewayControllerTest {
   @Autowired
   private CardDataCipher cardDataCipher;
 
+  @Autowired
+  private PaymentGatewayProcessor processor;
+
+  @Autowired
+  private org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
+
   @MockBean
   private BankClient bankClient;
 
+  // The H2 instance is shared across tests in this class; each test needs a clean slate so a
+  // RETRYABLE row left by one test cannot be claimed by another test's worker pass.
+  @BeforeEach
+  void clearPayments() {
+    jdbcTemplate.update("DELETE FROM payments");
+  }
+
   @Test
   void whenPaymentWithIdExistThenCorrectPaymentIsReturned() throws Exception {
-    PaymentRecord payment = new PaymentRecord(
-        UUID.randomUUID(), PaymentStatus.AUTHORIZED, "auth-code",
-        4321, cardDataCipher.encrypt("2222405343248877"), 12, 2030, "USD", 10);
+    String key = UUID.randomUUID().toString();
+    UUID id = paymentsRepository.begin(key, "fingerprint",
+        new PaymentsRepository.RequestSnapshot(
+            cardDataCipher.encrypt(VALID_CARD), "cipher-cvv", 12, 2030, "USD", 10)).paymentId();
 
-    paymentsRepository.add(payment);
+    PaymentRecord record = new PaymentRecord(
+        id, PaymentStatus.AUTHORIZED, "auth-code", 4321, 12, 2030, "USD", 10);
+    paymentsRepository.complete(key, record);
 
-    mvc.perform(get("/payment/" + payment.id()))
+    mvc.perform(get("/payment/" + id))
         .andExpect(status().isOk())
-        .andExpect(jsonPath("$.id").value(payment.id().toString()))
-        .andExpect(jsonPath("$.status").value(payment.status().getName()))
-        .andExpect(jsonPath("$.cardNumberLastFour").value(payment.cardNumberLastFour()))
-        .andExpect(jsonPath("$.expiryMonth").value(payment.expiryMonth()))
-        .andExpect(jsonPath("$.expiryYear").value(payment.expiryYear()))
-        .andExpect(jsonPath("$.currency").value(payment.currency()))
-        .andExpect(jsonPath("$.amount").value(payment.amount()))
+        .andExpect(jsonPath("$.id").value(id.toString()))
+        .andExpect(jsonPath("$.status").value("Authorized"))
+        .andExpect(jsonPath("$.cardNumberLastFour").value(4321))
+        .andExpect(jsonPath("$.expiryMonth").value(12))
+        .andExpect(jsonPath("$.expiryYear").value(2030))
+        .andExpect(jsonPath("$.currency").value("USD"))
+        .andExpect(jsonPath("$.amount").value(10))
         .andExpect(content().string(not(containsString("auth-code"))));
   }
 
@@ -109,6 +129,7 @@ class PaymentGatewayControllerTest {
         .thenReturn(new BankPaymentResponse(true, "auth-code"));
 
     String response = mvc.perform(post("/payment")
+            .header("Idempotency-Key", UUID.randomUUID().toString())
             .contentType(MediaType.APPLICATION_JSON)
             .content(body(VALID_CARD, 4, 2030, "gbp", 1050, "123")))
         .andExpect(status().isCreated())
@@ -125,8 +146,9 @@ class PaymentGatewayControllerTest {
         .andReturn().getResponse().getContentAsString();
 
     String id = JsonPath.read(response, "$.id");
-    assertThat(paymentsRepository.get(UUID.fromString(id)))
-        .hasValueSatisfying(record -> assertThat(record.authorizationCode()).isEqualTo("auth-code"));
+    String storedAuthCode = jdbcTemplate.queryForObject(
+        "SELECT authorization_code FROM payments WHERE id = ?", String.class, id);
+    assertThat(storedAuthCode).isEqualTo("auth-code");
     mvc.perform(get("/payment/" + id))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.status").value("Authorized"))
@@ -138,11 +160,11 @@ class PaymentGatewayControllerTest {
     verify(bankClient).authorize(captor.capture(), bankKey.capture());
     // The bank receives our payment id as its idempotency key on every authorization.
     assertThat(bankKey.getValue()).isEqualTo(id);
-    assertThat(captor.getValue().cardNumber()).isEqualTo(VALID_CARD);
-    assertThat(captor.getValue().expiryDate()).isEqualTo("04/2030");
-    assertThat(captor.getValue().currency()).isEqualTo("GBP");
-    assertThat(captor.getValue().amount()).isEqualTo(1050);
-    assertThat(captor.getValue().cvv()).isEqualTo("123");
+    assertThat(captor.getValue().getCardNumber()).isEqualTo(VALID_CARD);
+    assertThat(captor.getValue().getExpiryDate()).isEqualTo("04/2030");
+    assertThat(captor.getValue().getCurrency()).isEqualTo("GBP");
+    assertThat(captor.getValue().getAmount()).isEqualTo(1050);
+    assertThat(captor.getValue().getCvv()).isEqualTo("123");
   }
 
   @Test
@@ -209,7 +231,7 @@ class PaymentGatewayControllerTest {
   }
 
   @Test
-  void differentKeysAndMissingKeyCreateSeparatePayments() throws Exception {
+  void differentKeysCreateSeparatePayments() throws Exception {
     when(bankClient.authorize(any(BankPaymentRequest.class), anyString()))
         .thenReturn(new BankPaymentResponse(true, "auth-code"));
 
@@ -217,15 +239,27 @@ class PaymentGatewayControllerTest {
         .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
     String second = postWithKey(UUID.randomUUID().toString())
         .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
-    String third = mvc.perform(post("/payment")
-            .contentType(MediaType.APPLICATION_JSON)
-            .content(body(VALID_CARD, 4, 2030, "GBP", 1050, "123")))
-        .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
 
     String firstId = JsonPath.read(first, "$.id");
     assertThat((String) JsonPath.read(second, "$.id")).isNotEqualTo(firstId);
-    assertThat((String) JsonPath.read(third, "$.id")).isNotEqualTo(firstId);
-    verify(bankClient, times(3)).authorize(any(), anyString());
+    verify(bankClient, times(2)).authorize(any(), anyString());
+  }
+
+  @Test
+  void missingOrBlankIdempotencyKeyReturns400WithoutCallingBank() throws Exception {
+    mvc.perform(post("/payment")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(body(VALID_CARD, 4, 2030, "GBP", 1050, "123")))
+        .andExpect(status().isBadRequest())
+        .andExpect(jsonPath("$.errorCode").value("IDEMPOTENCY_KEY_REQUIRED"));
+    mvc.perform(post("/payment")
+            .header("Idempotency-Key", "  ")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content(body(VALID_CARD, 4, 2030, "GBP", 1050, "123")))
+        .andExpect(status().isBadRequest())
+        .andExpect(jsonPath("$.errorCode").value("IDEMPOTENCY_KEY_REQUIRED"));
+
+    verifyNoInteractions(bankClient);
   }
 
   @Test
@@ -238,16 +272,20 @@ class PaymentGatewayControllerTest {
     postWithKey(key)
         .andExpect(status().isServiceUnavailable())
         .andExpect(jsonPath("$.errorCode").value("BANK_UNAVAILABLE"));
-    String second = postWithKey(key)
-        .andExpect(status().isCreated())
-        .andExpect(jsonPath("$.status").value("Authorized"))
+    // A client retry of a retryable key gets 409; only the worker claims it.
+    postWithKey(key)
+        .andExpect(status().isConflict())
+        .andExpect(jsonPath("$.errorCode").value("IDEMPOTENCY_KEY_IN_PROGRESS"));
+    processor.retryPendingPayments(Instant.now().plusSeconds(300));
+    String replayed = postWithKey(key)
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.status").value("Authorized")) // replay, no third bank call
         .andReturn().getResponse().getContentAsString();
-    postWithKey(key).andExpect(status().isOk()); // now completed, replay without another bank call
 
     ArgumentCaptor<String> bankKeys = ArgumentCaptor.forClass(String.class);
     verify(bankClient, times(2)).authorize(any(), bankKeys.capture());
     assertThat(bankKeys.getAllValues().get(0)).isEqualTo(bankKeys.getAllValues().get(1));
-    assertThat(bankKeys.getAllValues().get(1)).isEqualTo(JsonPath.read(second, "$.id"));
+    assertThat(bankKeys.getAllValues().get(1)).isEqualTo(JsonPath.read(replayed, "$.id"));
   }
 
   @Test
@@ -256,6 +294,7 @@ class PaymentGatewayControllerTest {
         .thenReturn(new BankPaymentResponse(false, ""));
 
     String response = mvc.perform(post("/payment")
+            .header("Idempotency-Key", UUID.randomUUID().toString())
             .contentType(MediaType.APPLICATION_JSON)
             .content(body("2222405343248872", 12, 2030, "USD", 100, "1234")))
         .andExpect(status().isCreated())
@@ -275,6 +314,7 @@ class PaymentGatewayControllerTest {
   void whenRequestIsInvalidThenPaymentIsRejectedWithoutCallingBank(String requestBody,
       String expectedError) throws Exception {
     mvc.perform(post("/payment")
+            .header("Idempotency-Key", UUID.randomUUID().toString())
             .contentType(MediaType.APPLICATION_JSON)
             .content(requestBody))
         .andExpect(status().isBadRequest())
@@ -300,6 +340,7 @@ class PaymentGatewayControllerTest {
         """.formatted(VALID_CARD, amount);
 
     mvc.perform(post("/payment")
+            .header("Idempotency-Key", UUID.randomUUID().toString())
             .contentType(MediaType.APPLICATION_JSON)
             .content(requestBody))
         .andExpect(status().isBadRequest())
@@ -314,6 +355,7 @@ class PaymentGatewayControllerTest {
         .thenThrow(new BankUnavailableException("bank down"));
 
     mvc.perform(post("/payment")
+            .header("Idempotency-Key", UUID.randomUUID().toString())
             .contentType(MediaType.APPLICATION_JSON)
             .content(body(VALID_CARD, 4, 2030, "GBP", 100, "123")))
         .andExpect(status().isServiceUnavailable())
@@ -328,6 +370,7 @@ class PaymentGatewayControllerTest {
         .thenThrow(new BankRequestInvalidException("missing expiry_date"));
 
     mvc.perform(post("/payment")
+            .header("Idempotency-Key", UUID.randomUUID().toString())
             .contentType(MediaType.APPLICATION_JSON)
             .content(body(VALID_CARD, 4, 2030, "GBP", 100, "123")))
         .andExpect(status().isBadRequest())
@@ -355,6 +398,15 @@ class PaymentGatewayControllerTest {
 
   private static Stream<Arguments> invalidBodies() {
     return Stream.of(
+        Arguments.of("""
+            {
+              "expiry_month": 4,
+              "expiry_year": 2030,
+              "currency": "GBP",
+              "amount": 100,
+              "cvv": "123"
+            }
+            """, "14 to 19"),
         Arguments.of(body("1234567890123", 4, 2030, "GBP", 100, "123"), "14 to 19"),
         Arguments.of(body("12345678901234567890", 4, 2030, "GBP", 100, "123"), "14 to 19"),
         Arguments.of(body("12345678901234a7", 4, 2030, "GBP", 100, "123"), "numeric"),

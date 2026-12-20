@@ -8,12 +8,14 @@ import java.util.Optional;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
-/** Restricts the merchant to the currency codes configured by the acquirer. */
+/**
+ * Business rule: restrict the merchant to the currency codes configured by the acquirer. The
+ * 3-letter shape is already enforced by the spec's {@code @Pattern}, and each configured code is
+ * checked with {@code CurrencySupport} at startup, so only the allowlist decision lives here.
+ */
 @Component
-@Order(3)
+@Order(2)
 public class CurrencyRule implements PaymentValidationRule {
-
-  static final String FORMAT_ERROR = "Currency must be a 3-letter ISO currency code";
 
   private final List<String> supported;
 
@@ -27,13 +29,7 @@ public class CurrencyRule implements PaymentValidationRule {
 
   @Override
   public Optional<String> validate(PostPaymentRequest request) {
-    String currency = request.getCurrency();
-    if (currency == null || !currency.trim().matches("[A-Za-z]{3}")) {
-      return Optional.of(FORMAT_ERROR);
-    }
-    if (!supported.contains(CurrencyNormalizer.normalize(currency))) {
-      return Optional.of(unsupportedError());
-    }
-    return Optional.empty();
+    String currency = CurrencyNormalizer.normalize(request.getCurrency());
+    return supported.contains(currency) ? Optional.empty() : Optional.of(unsupportedError());
   }
 }

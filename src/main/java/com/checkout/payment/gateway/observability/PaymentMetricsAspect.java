@@ -37,7 +37,9 @@ public class PaymentMetricsAspect {
     this.tracer = tracer;
   }
 
-  @Pointcut("execution(public * com.checkout.payment.gateway.service..*.*(..))")
+  // Only the client-facing service is measured. PaymentGatewayProcessor is an internal
+  // collaborator called from processPayment; weaving it too would double-count errors.
+  @Pointcut("execution(public * com.checkout.payment.gateway.service.PaymentGatewayService.*(..))")
   void serviceMethods() {}
 
   /**

@@ -23,8 +23,9 @@ JWTs locally against the configured JWK set; client roles under
 - The gateway never sees or forwards user identity into the business layer; payment id is the only
   lookup key.
 - Local demo needs Keycloak running, or `--payment.security.enabled=false`.
-- Generated OpenAPI cannot infer this from `@PreAuthorize`, so the security scheme is declared
-  explicitly in `OpenApiConfiguration`.
+- The security scheme is declared explicitly in the hand-maintained OpenAPI contract
+  (`src/main/resources/openapi/payment-gateway.yaml`), since it cannot be inferred from
+  `@PreAuthorize`.
 
 ## Alternatives considered
 

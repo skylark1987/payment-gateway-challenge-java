@@ -1,7 +1,6 @@
 package com.checkout.payment.gateway.exception;
 
 import com.checkout.payment.gateway.enums.ErrorCode;
-import com.checkout.payment.gateway.model.ErrorOutcome;
 import com.checkout.payment.gateway.model.ErrorResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -30,6 +29,12 @@ public class CommonExceptionHandler {
     return response(ErrorCode.PAYMENT_REJECTED, HttpStatus.BAD_REQUEST, ex.getMessage());
   }
 
+  @ExceptionHandler(IdempotencyKeyRequiredException.class)
+  public ResponseEntity<ErrorResponse> handleIdempotencyKeyRequired(
+      IdempotencyKeyRequiredException ex) {
+    return response(ErrorCode.IDEMPOTENCY_KEY_REQUIRED, HttpStatus.BAD_REQUEST);
+  }
+
   // Both idempotency failures are 409 but mean different things to the caller: CONFLICT is
   // permanent (wrong body for that key, use a new key), IN_PROGRESS is transient (retry later).
   @ExceptionHandler(IdempotencyConflictException.class)
@@ -43,11 +48,14 @@ public class CommonExceptionHandler {
     return response(ErrorCode.IDEMPOTENCY_KEY_IN_PROGRESS, HttpStatus.CONFLICT);
   }
 
-  /** A retry of a terminal failure returns the exact status and body of the first failure. */
+  /**
+   * A retry of a terminal failure returns the stored error code. Only 4XX failures are ever marked
+   * terminal, so the replayed status is always 400; the message comes from the code, not from a
+   * stored response snapshot.
+   */
   @ExceptionHandler(ReplayedFailureException.class)
   public ResponseEntity<ErrorResponse> handleReplayedFailure(ReplayedFailureException ex) {
-    ErrorOutcome failure = ex.failure();
-    return new ResponseEntity<>(failure.toResponse(), HttpStatus.valueOf(failure.status()));
+    return response(ex.errorCode(), HttpStatus.BAD_REQUEST, ex.errorCode().message());
   }
 
   @ExceptionHandler(BankUnavailableException.class)
@@ -87,7 +95,7 @@ public class CommonExceptionHandler {
   }
 
   private ResponseEntity<ErrorResponse> response(ErrorCode errorCode, HttpStatus status) {
-    return new ResponseEntity<>(new ErrorResponse(errorCode), status);
+    return new ResponseEntity<>(new ErrorResponse(errorCode, errorCode.message()), status);
   }
 
   private ResponseEntity<ErrorResponse> response(

@@ -2,6 +2,7 @@ plugins {
     id 'java'
     id 'org.springframework.boot' version '3.1.5'
     id 'io.spring.dependency-management' version '1.0.15.RELEASE'
+    id 'org.openapi.generator' version '7.2.0'
 }
 
 group = 'com.checkout'
@@ -22,7 +23,10 @@ dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-actuator'
     implementation 'org.springframework.boot:spring-boot-starter-aop'
     implementation 'org.springframework.boot:spring-boot-starter-oauth2-resource-server'
+    implementation 'org.springframework.boot:spring-boot-starter-validation'
     implementation 'org.springdoc:springdoc-openapi-starter-webmvc-ui:2.2.0'
+    // ISO 4217 codes with minor units plus fund/precious-metal metadata, used by CurrencySupport.
+    implementation 'com.neovisionaries:nv-i18n:1.29'
 
     implementation 'io.micrometer:micrometer-tracing-bridge-otel'
     implementation 'io.opentelemetry:opentelemetry-exporter-otlp'
@@ -34,14 +38,110 @@ tasks.named('test') {
     useJUnitPlatform()
 }
 
-tasks.register('generateOpenApiDocs', Test) {
-    description = 'Regenerates docs/openapi.yaml from the Spring application context.'
-    group = 'documentation'
-    testClassesDirs = sourceSets.test.output.classesDirs
-    classpath = sourceSets.test.runtimeClasspath
-    useJUnitPlatform()
-    systemProperty 'openapi.generate', 'true'
-    filter {
-        includeTestsMatching 'com.checkout.payment.gateway.docs.OpenApiDocumentationTest'
+// The wire contract is the single source of truth: Java request/response models are generated
+// from src/main/resources/openapi/payment-gateway.yaml at build time and never hand-edited. Only
+// models are generated (apis/supportingFiles are off); the controller and service stay hand-written
+// so the ErrorCode contract, idempotency state machine and worker remain untouched.
+def openApiGeneratedDir = layout.buildDirectory.dir('generated/openapi')
+def bankOpenApiGeneratedDir = layout.buildDirectory.dir('generated/openapi-bank')
+
+sourceSets {
+    main {
+        java {
+            srcDir(openApiGeneratedDir.map { it.dir('src/main/java') })
+            srcDir(bankOpenApiGeneratedDir.map { it.dir('src/main/java') })
+        }
     }
+}
+
+// The generator still emits standalone enum classes for the two mapped schemas. They are unused
+// (all fields point at the hand-written enums in com.checkout.payment.gateway.enums) and would
+// create confusing duplicate class names, so remove them right after generation.
+tasks.named('openApiGenerate') {
+    doLast {
+        def modelDir = file("${openApiGeneratedDir.get().asFile}/src/main/java/com/checkout/payment/gateway/model")
+        delete file("$modelDir/PaymentStatus.java")
+        delete file("$modelDir/ErrorCode.java")
+    }
+}
+
+tasks.named('compileJava') {
+    dependsOn 'openApiGenerate', 'openApiGenerateBank'
+}
+
+openApiGenerate {
+    generatorName = 'spring'
+    inputSpec = "$projectDir/src/main/resources/openapi/payment-gateway.yaml"
+    outputDir = openApiGeneratedDir.get().asFile.absolutePath
+    cleanupOutput = true
+    modelPackage = 'com.checkout.payment.gateway.model'
+    // Reuse the existing enums instead of generating duplicate classes: PaymentStatus maps wire
+    // values through @JsonValue/@JsonCreator, ErrorCode keeps its default messages and the
+    // process/replay logic depends on the same enum type.
+    typeMappings = [
+        PaymentStatus: 'com.checkout.payment.gateway.enums.PaymentStatus',
+        ErrorCode    : 'com.checkout.payment.gateway.enums.ErrorCode'
+    ]
+    importMappings = [
+        PaymentStatus: 'com.checkout.payment.gateway.enums.PaymentStatus',
+        ErrorCode    : 'com.checkout.payment.gateway.enums.ErrorCode'
+    ]
+    configOptions = [
+        useSpringBoot3         : 'true',
+        useJakartaEe           : 'true',
+        useBeanValidation      : 'true',
+        openApiNullable        : 'false',
+        annotationLibrary      : 'none',
+        documentationProvider  : 'none',
+        hideGenerationTimestamp: 'true',
+        serializableModel      : 'true'
+    ]
+    globalProperties = [
+        apis           : 'false',
+        models         : '',
+        supportingFiles: 'false',
+        apiTests       : 'false',
+        apiDocs        : 'false',
+        modelTests     : 'false',
+        modelDocs      : 'false'
+    ]
+    generateApiTests = false
+    generateApiDocumentation = false
+    generateModelTests = false
+    generateModelDocumentation = false
+}
+
+// The bank simulator is a separate external service: its contract lives in its own spec and its
+// models are generated into a dedicated package so they cannot be confused with our public DTOs.
+// Bean validation is off here — we send to the bank what we already validated at our own edge.
+tasks.register('openApiGenerateBank',
+    org.openapitools.generator.gradle.plugin.tasks.GenerateTask) {
+    generatorName = 'spring'
+    inputSpec = "$projectDir/src/main/resources/openapi/bank-simulator.yaml"
+    outputDir = bankOpenApiGeneratedDir.get().asFile.absolutePath
+    cleanupOutput = true
+    modelPackage = 'com.checkout.payment.gateway.bank.model'
+    configOptions = [
+        useSpringBoot3         : 'true',
+        useJakartaEe           : 'true',
+        useBeanValidation      : 'false',
+        openApiNullable        : 'false',
+        annotationLibrary      : 'none',
+        documentationProvider  : 'none',
+        hideGenerationTimestamp: 'true',
+        serializableModel      : 'true'
+    ]
+    globalProperties = [
+        apis           : 'false',
+        models         : '',
+        supportingFiles: 'false',
+        apiTests       : 'false',
+        apiDocs        : 'false',
+        modelTests     : 'false',
+        modelDocs      : 'false'
+    ]
+    generateApiTests = false
+    generateApiDocumentation = false
+    generateModelTests = false
+    generateModelDocumentation = false
 }

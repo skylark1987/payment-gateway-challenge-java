@@ -1,0 +1,97 @@
+openapi: 3.0.3
+info:
+  title: Bank Simulator API
+  description: |
+    Wire contract of the acquiring bank simulator called by the payment gateway.
+
+    This is an external service, so its request/response models are generated from
+    this file into a dedicated package instead of being maintained by hand in the
+    gateway. It is deliberately separate from payment-gateway.yaml (our public API).
+  version: 1.0.0
+
+servers:
+  - url: http://localhost:8080
+    description: Local bank simulator
+
+paths:
+  /payments:
+    post:
+      summary: Authorize a card payment
+      operationId: authorizePayment
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Client-generated key reused across retries so the bank de-duplicates.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BankPaymentRequest'
+      responses:
+        '200':
+          description: Authorization result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BankPaymentResponse'
+        '400':
+          description: The request is not supported by the simulator
+        '503':
+          description: The simulator is unavailable
+
+components:
+  schemas:
+    BankPaymentRequest:
+      type: object
+      required:
+        - card_number
+        - expiry_date
+        - currency
+        - amount
+        - cvv
+      properties:
+        card_number:
+          type: string
+          format: password
+          description: PAN without separators. Marked password so generated toString() masks it.
+          pattern: '^[0-9]{14,19}$'
+          example: "2222405343248877"
+        expiry_date:
+          type: string
+          description: Card expiry in MM/YYYY format.
+          pattern: '^(0[1-9]|1[0-2])/[0-9]{4}$'
+          example: "04/2030"
+        currency:
+          type: string
+          description: Three-letter ISO 4217 currency code.
+          example: GBP
+        amount:
+          type: integer
+          format: int32
+          description: Amount in the currency's minor unit, as defined by ISO 4217.
+          example: 100
+        cvv:
+          type: string
+          format: password
+          description: Card verification value. Marked password so generated toString() masks it.
+          pattern: '^[0-9]{3,4}$'
+          example: "123"
+
+    BankPaymentResponse:
+      type: object
+      required:
+        - authorized
+        - authorization_code
+      properties:
+        authorized:
+          type: boolean
+          description: Whether the bank authorized the payment.
+          example: true
+        authorization_code:
+          type: string
+          description: Bank authorization code. Empty when declined.
+          example: "auth-code"

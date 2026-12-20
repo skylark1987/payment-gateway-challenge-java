@@ -13,8 +13,8 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 import com.checkout.payment.gateway.configuration.BankProperties;
 import com.checkout.payment.gateway.exception.BankRequestInvalidException;
 import com.checkout.payment.gateway.exception.BankUnavailableException;
-import com.checkout.payment.gateway.model.BankPaymentRequest;
-import com.checkout.payment.gateway.model.BankPaymentResponse;
+import com.checkout.payment.gateway.bank.model.BankPaymentRequest;
+import com.checkout.payment.gateway.bank.model.BankPaymentResponse;
 import java.io.IOException;
 import java.time.Duration;
 import org.junit.jupiter.api.BeforeEach;
@@ -62,8 +62,8 @@ class BankClientTest {
 
     BankPaymentResponse response = bankClient.authorize(request(), PAYMENT_ID);
 
-    assertThat(response.authorized()).isTrue();
-    assertThat(response.authorizationCode()).isEqualTo("auth-123");
+    assertThat(response.getAuthorized()).isTrue();
+    assertThat(response.getAuthorizationCode()).isEqualTo("auth-123");
     server.verify();
   }
 
@@ -74,7 +74,7 @@ class BankClientTest {
             {"authorized": false, "authorization_code": ""}
             """, MediaType.APPLICATION_JSON));
 
-    assertThat(bankClient.authorize(request(), PAYMENT_ID).authorized()).isFalse();
+    assertThat(bankClient.authorize(request(), PAYMENT_ID).getAuthorized()).isFalse();
     server.verify();
   }
 

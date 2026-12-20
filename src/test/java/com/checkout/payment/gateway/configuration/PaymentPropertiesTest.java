@@ -22,10 +22,13 @@ class PaymentPropertiesTest {
   }
 
   @Test
-  void rejectsMalformedCode() {
+  void rejectsMalformedOrNonPayableCodes() {
     assertThatThrownBy(() -> new PaymentProperties(List.of("POUND")))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("3-letter ISO");
+    assertThatThrownBy(() -> new PaymentProperties(List.of("XXX")))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("payable ISO 4217");
   }
 
   @Test

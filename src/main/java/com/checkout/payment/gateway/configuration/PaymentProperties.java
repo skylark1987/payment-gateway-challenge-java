@@ -1,5 +1,6 @@
 package com.checkout.payment.gateway.configuration;
 
+import com.checkout.payment.gateway.currency.CurrencySupport;
 import com.checkout.payment.gateway.util.CurrencyNormalizer;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -9,8 +10,9 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 /**
  * Typed configuration for the currency codes the gateway accepts.
  *
- * <p>Validation runs at startup so a bad deployment fails fast instead of rejecting every payment
- * at runtime. The challenge allows at most three ISO currency codes.
+ * <p>The challenge allows at most three ISO currency codes. Configuration is validated at startup
+ * with {@link CurrencySupport}, so a bad deployment fails fast instead of rejecting every payment
+ * at runtime.
  */
 @ConfigurationProperties(prefix = "payment")
 public record PaymentProperties(List<String> supportedCurrencies) {
@@ -29,7 +31,12 @@ public record PaymentProperties(List<String> supportedCurrencies) {
         throw new IllegalArgumentException(
             "payment.supported-currencies must contain 3-letter ISO codes: " + code);
       }
-      normalized.add(CurrencyNormalizer.normalize(code));
+      String canonical = CurrencyNormalizer.normalize(code);
+      if (CurrencySupport.find(canonical).isEmpty()) {
+        throw new IllegalArgumentException(
+            "payment.supported-currencies must contain payable ISO 4217 codes: " + code);
+      }
+      normalized.add(canonical);
     }
     supportedCurrencies = List.copyOf(normalized);
   }

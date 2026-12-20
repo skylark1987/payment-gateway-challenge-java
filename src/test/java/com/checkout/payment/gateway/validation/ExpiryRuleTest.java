@@ -33,12 +33,6 @@ class ExpiryRuleTest {
         .contains("Expiry month/year must be in the future");
   }
 
-  @Test
-  void invalidMonthIsReportedFirst() {
-    assertThat(rule.validate(request(0, 0)))
-        .contains("Expiry month must be between 1 and 12");
-  }
-
   private PostPaymentRequest request(int month, int year) {
     PostPaymentRequest request = new PostPaymentRequest();
     request.setCardNumber("2222405343248877");

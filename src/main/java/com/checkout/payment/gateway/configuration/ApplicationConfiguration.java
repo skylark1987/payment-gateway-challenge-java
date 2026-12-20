@@ -9,6 +9,8 @@ import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.web.client.RestTemplate;
+import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 /**
  * Infrastructure beans shared across layers: the HTTP client for the bank, strict JSON parsing, and
@@ -17,7 +19,7 @@ import org.springframework.web.client.RestTemplate;
  */
 @Configuration
 @EnableConfigurationProperties({BankProperties.class, PaymentProperties.class})
-public class ApplicationConfiguration {
+public class ApplicationConfiguration implements WebMvcConfigurer {
 
   /** Timeouts come from typed properties so a slow bank cannot hold a request thread forever. */
   @Bean
@@ -43,5 +45,17 @@ public class ApplicationConfiguration {
   @Bean
   public Clock clock() {
     return Clock.systemUTC();
+  }
+
+  /**
+   * Exposes the OpenAPI contract as a documentation resource. The spec lives under {@code openapi/}
+   * because it drives model generation, not because it is a general static asset; Swagger UI is
+   * pointed at it via {@code springdoc.swagger-ui.url} so the served docs are the same contract the
+   * code is generated from.
+   */
+  @Override
+  public void addResourceHandlers(ResourceHandlerRegistry registry) {
+    registry.addResourceHandler("/openapi/**")
+        .addResourceLocations("classpath:/openapi/");
   }
 }

@@ -1,8 +1,6 @@
 package com.checkout.payment.gateway.exception;
 
 import com.checkout.payment.gateway.enums.ErrorCode;
-import com.checkout.payment.gateway.model.ErrorOutcome;
-import org.springframework.http.HttpStatus;
 
 /**
  * The bank answered 400: the request our gateway sent is missing required fields. Retrying the
@@ -15,8 +13,7 @@ public class BankRequestInvalidException extends BankException implements NonRet
   }
 
   @Override
-  public ErrorOutcome errorOutcome() {
-    return new ErrorOutcome(HttpStatus.BAD_REQUEST.value(), ErrorCode.BANK_REQUEST_INVALID,
-        ErrorCode.BANK_REQUEST_INVALID.message());
+  public ErrorCode errorCode() {
+    return ErrorCode.BANK_REQUEST_INVALID;
   }
 }

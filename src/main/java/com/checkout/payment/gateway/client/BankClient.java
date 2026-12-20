@@ -1,7 +1,7 @@
 package com.checkout.payment.gateway.client;
 
-import com.checkout.payment.gateway.model.BankPaymentRequest;
-import com.checkout.payment.gateway.model.BankPaymentResponse;
+import com.checkout.payment.gateway.bank.model.BankPaymentRequest;
+import com.checkout.payment.gateway.bank.model.BankPaymentResponse;
 
 /**
  * Port for the acquiring bank. The gateway depends on this abstraction, not on HTTP or on

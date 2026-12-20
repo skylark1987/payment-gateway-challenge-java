@@ -1,21 +1,21 @@
 package com.checkout.payment.gateway.exception;
 
-import com.checkout.payment.gateway.model.ErrorOutcome;
+import com.checkout.payment.gateway.enums.ErrorCode;
 
 /**
- * Carries the error response stored for a terminal {@code FAILED} idempotency key. Thrown from the
- * idempotency check so the web layer can return exactly the first attempt's status and error body.
+ * Carries the stored error code of a terminal {@code FAILED} idempotency key. Thrown by the service
+ * when a retry comes back with the same key; the web layer maps the code to the response.
  */
 public class ReplayedFailureException extends RuntimeException {
 
-  private final ErrorOutcome failure;
+  private final ErrorCode errorCode;
 
-  public ReplayedFailureException(ErrorOutcome failure) {
-    super("Replaying failed attempt: " + failure.errorCode());
-    this.failure = failure;
+  public ReplayedFailureException(ErrorCode errorCode) {
+    super("Replaying failed attempt: " + errorCode);
+    this.errorCode = errorCode;
   }
 
-  public ErrorOutcome failure() {
-    return failure;
+  public ErrorCode errorCode() {
+    return errorCode;
   }
 }

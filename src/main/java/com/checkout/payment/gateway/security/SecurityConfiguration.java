@@ -108,6 +108,7 @@ public class SecurityConfiguration {
         cause.getClass().getSimpleName());
     response.setStatus(status.value());
     response.setContentType(MediaType.APPLICATION_JSON_VALUE);
-    objectMapper.writeValue(response.getOutputStream(), new ErrorResponse(errorCode));
+    objectMapper.writeValue(response.getOutputStream(),
+        new ErrorResponse(errorCode, errorCode.message()));
   }
 }

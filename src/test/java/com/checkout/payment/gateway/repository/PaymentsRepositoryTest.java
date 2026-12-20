@@ -2,18 +2,17 @@ package com.checkout.payment.gateway.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.assertj.core.api.Assertions.catchThrowable;
 
 import com.checkout.payment.gateway.enums.ErrorCode;
 import com.checkout.payment.gateway.enums.PaymentStatus;
 import com.checkout.payment.gateway.exception.IdempotencyConflictException;
 import com.checkout.payment.gateway.exception.IdempotencyInProgressException;
-import com.checkout.payment.gateway.exception.ReplayedFailureException;
-import com.checkout.payment.gateway.model.ErrorOutcome;
 import com.checkout.payment.gateway.model.PaymentRecord;
-import com.checkout.payment.gateway.model.PostPaymentResponse;
 import com.checkout.payment.gateway.repository.PaymentsRepository.Attempt;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.checkout.payment.gateway.repository.PaymentsRepository.RequestSnapshot;
+import com.checkout.payment.gateway.repository.PaymentsRepository.RetryCandidate;
+import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -42,7 +41,7 @@ class PaymentsRepositoryTest {
         .generateUniqueName(true)
         .addScript("classpath:schema.sql")
         .build();
-    repository = new PaymentsRepository(new JdbcTemplate(database), new ObjectMapper());
+    repository = new PaymentsRepository(new JdbcTemplate(database));
   }
 
   @AfterEach
@@ -51,94 +50,100 @@ class PaymentsRepositoryTest {
   }
 
   @Test
-  void storesAndReadsEveryField() {
-    UUID id = UUID.randomUUID();
-    PaymentRecord record = new PaymentRecord(id, PaymentStatus.DECLINED, "",
-        8877, "ciphertext-not-the-pan", 4, 2030, "GBP", 1050);
-
-    repository.add(record);
+  void storesAndReadsInternalPaymentFields() {
+    Attempt attempt = repository.begin("stored-key", "fingerprint",
+        snapshot("ciphertext-not-the-pan", 4, 2030, "GBP", 1050));
+    UUID id = attempt.paymentId();
+    repository.complete("stored-key",
+        record(id, PaymentStatus.DECLINED, 4, 2030, "GBP", 1050));
 
     assertThat(repository.get(id)).hasValueSatisfying(stored -> {
       assertThat(stored.id()).isEqualTo(id);
       assertThat(stored.status()).isEqualTo(PaymentStatus.DECLINED);
-      assertThat(stored.authorizationCode()).isEmpty();
       assertThat(stored.cardNumberLastFour()).isEqualTo(8877);
-      assertThat(stored.encryptedCardNumber()).isEqualTo("ciphertext-not-the-pan");
       assertThat(stored.expiryMonth()).isEqualTo(4);
       assertThat(stored.expiryYear()).isEqualTo(2030);
       assertThat(stored.currency()).isEqualTo("GBP");
       assertThat(stored.amount()).isEqualTo(1050);
+      // The authorization code is part of the record and persisted in the row, but never public.
+      assertThat(stored.authorizationCode()).isEqualTo("auth-code");
     });
+    assertThat(jdbc().queryForObject(
+        "SELECT encrypted_card_number FROM payments WHERE id = ?", String.class, id.toString()))
+        .isEqualTo("ciphertext-not-the-pan");
+    assertThat(jdbc().queryForObject(
+        "SELECT authorization_code FROM payments WHERE id = ?", String.class, id.toString()))
+        .isEqualTo("auth-code");
   }
 
   @Test
-  void unknownIdIsEmptyAndReAddingByIdReplacesTheRecord() {
-    UUID id = UUID.randomUUID();
+  void unknownIdIsEmptyUntilComplete() {
+    Attempt attempt = repository.begin("complete-key", "fingerprint", snapshot());
+    UUID id = attempt.paymentId();
     assertThat(repository.get(id)).isEmpty();
 
-    repository.add(record(id, "cipher-1", 100));
-    repository.add(record(id, "cipher-2", 200));
-
+    repository.complete("complete-key", record(id));
     assertThat(repository.get(id)).hasValueSatisfying(stored -> {
-      assertThat(stored.encryptedCardNumber()).isEqualTo("cipher-2");
-      assertThat(stored.amount()).isEqualTo(200);
+      assertThat(stored.amount()).isEqualTo(100);
+      assertThat(stored.currency()).isEqualTo("GBP");
     });
   }
 
   @Test
-  void completedKeyReplaysTheStoredResponse() {
-    UUID id = UUID.randomUUID();
-    Attempt first = repository.begin("key", "fingerprint", id);
-    assertThat(first.paymentId()).isEqualTo(id);
+  void completedKeyReplaysTheStoredRecordInsteadOfAResponseBody() {
+    Attempt first = repository.begin("key", "fingerprint", snapshot());
+    UUID id = first.paymentId();
     assertThat(first.isReplay()).isFalse();
 
-    repository.complete("key", response(id));
+    repository.complete("key", record(id));
 
-    Attempt replay = repository.begin("key", "fingerprint", UUID.randomUUID());
+    Attempt replay = repository.begin("key", "fingerprint", snapshot());
     assertThat(replay.isReplay()).isTrue();
     assertThat(replay.paymentId()).isEqualTo(id);
-    assertThat(replay.replay().getId()).isEqualTo(id);
-    assertThat(replay.replay().getStatus()).isEqualTo(PaymentStatus.AUTHORIZED);
-    assertThat(replay.replay().getAmount()).isEqualTo(100);
+    assertThat(replay.errorCode()).isNull();
+    assertThat(replay.record()).isNotNull();
+    assertThat(replay.record().id()).isEqualTo(id);
+    assertThat(replay.record().status()).isEqualTo(PaymentStatus.AUTHORIZED);
+    assertThat(replay.record().amount()).isEqualTo(100);
   }
 
   @Test
-  void retryableKeyReusesThePaymentIdAfterAFailure() {
-    UUID id = UUID.randomUUID();
-    Attempt first = repository.begin("key", "fingerprint", id);
+  void retryableKeyIsRejectedForClientsAndClaimedOnlyByTheWorker() {
+    Attempt first = repository.begin("key", "fingerprint", snapshot());
     assertThat(first.isReplay()).isFalse();
 
     repository.markRetryable("key");
 
-    Attempt retry = repository.begin("key", "fingerprint", UUID.randomUUID());
-    assertThat(retry.isReplay()).isFalse();
-    assertThat(retry.paymentId()).isEqualTo(id);
+    // A client retry never claims the row: it gets 409 and the worker owns the retry.
+    assertThatThrownBy(() -> repository.begin("key", "fingerprint", snapshot()))
+        .isInstanceOf(IdempotencyInProgressException.class);
+    List<RetryCandidate> claimed = repository.claimRetryable();
+    assertThat(claimed).hasSize(1);
+    assertThat(claimed.get(0).paymentId()).isEqualTo(first.paymentId());
   }
 
   @Test
   void inProgressKeyIsRejectedAndADifferentBodyAlwaysConflicts() {
-    repository.begin("key", "fingerprint", UUID.randomUUID());
+    repository.begin("key", "fingerprint", snapshot());
 
-    assertThatThrownBy(() -> repository.begin("key", "fingerprint", UUID.randomUUID()))
+    assertThatThrownBy(() -> repository.begin("key", "fingerprint", snapshot()))
         .isInstanceOf(IdempotencyInProgressException.class);
-    assertThatThrownBy(() -> repository.begin("key", "another-fingerprint", UUID.randomUUID()))
+    assertThatThrownBy(() -> repository.begin("key", "another-fingerprint", snapshot()))
         .isInstanceOf(IdempotencyConflictException.class);
   }
 
   @Test
-  void onlyOneConcurrentRetryTakesOwnershipOfARetryableKey() throws Exception {
-    UUID id = UUID.randomUUID();
-    repository.begin("key", "fingerprint", id);
+  void onlyOneConcurrentWorkerClaimTakesOwnershipOfARetryableKey() throws Exception {
+    repository.begin("key", "fingerprint", snapshot());
     repository.markRetryable("key");
 
     ExecutorService pool = Executors.newFixedThreadPool(2);
     CountDownLatch ready = new CountDownLatch(2);
     CountDownLatch go = new CountDownLatch(1);
     AtomicInteger owners = new AtomicInteger();
-    AtomicInteger rejected = new AtomicInteger();
     try {
-      Future<?> first = pool.submit(() -> retry(ready, go, owners, rejected));
-      Future<?> second = pool.submit(() -> retry(ready, go, owners, rejected));
+      Future<?> first = pool.submit(() -> claim(ready, go, owners));
+      Future<?> second = pool.submit(() -> claim(ready, go, owners));
       assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
       go.countDown();
       first.get(5, TimeUnit.SECONDS);
@@ -148,80 +153,111 @@ class PaymentsRepositoryTest {
       pool.shutdownNow();
     }
     assertThat(owners.get()).isEqualTo(1);
-    assertThat(rejected.get()).isEqualTo(1);
   }
 
-  private Void retry(CountDownLatch ready, CountDownLatch go,
-      AtomicInteger owners, AtomicInteger rejected) throws InterruptedException {
+  private Void claim(CountDownLatch ready, CountDownLatch go, AtomicInteger owners)
+      throws InterruptedException {
     ready.countDown();
     go.await(5, TimeUnit.SECONDS);
-    try {
-      Attempt attempt = repository.begin("key", "fingerprint", UUID.randomUUID());
-      if (!attempt.isReplay()) {
-        owners.incrementAndGet();
-      }
-    } catch (IdempotencyInProgressException ex) {
-      rejected.incrementAndGet();
+    if (!repository.claimRetryable().isEmpty()) {
+      owners.incrementAndGet();
     }
     return null;
   }
 
   @Test
-  void paymentColumnsAndIdempotencyStateShareTheSameRow() {
-    UUID id = UUID.randomUUID();
-    repository.begin("key", "fingerprint", id);
+  void paymentOutcomeAndIdempotencyStateShareTheSameRow() {
+    Attempt first = repository.begin("key", "fingerprint", snapshot());
+    UUID id = first.paymentId();
     // A reservation is only a placeholder until the bank answers: it is not a payment yet.
     assertThat(repository.get(id)).isEmpty();
-    repository.add(record(id));
 
-    // Writing payment columns must not clear the reservation or its fingerprint.
-    assertThatThrownBy(() -> repository.begin("key", "fingerprint", UUID.randomUUID()))
+    // The reservation stays intact while the bank call is in flight.
+    assertThatThrownBy(() -> repository.begin("key", "fingerprint", snapshot()))
         .isInstanceOf(IdempotencyInProgressException.class);
-    assertThatThrownBy(() -> repository.begin("key", "another-fingerprint", UUID.randomUUID()))
+    assertThatThrownBy(() -> repository.begin("key", "another-fingerprint", snapshot()))
         .isInstanceOf(IdempotencyConflictException.class);
 
-    repository.complete("key", response(id));
-    Attempt replay = repository.begin("key", "fingerprint", UUID.randomUUID());
-    assertThat(replay.replay().getId()).isEqualTo(id);
+    repository.complete("key", record(id));
+    Attempt replay = repository.begin("key", "fingerprint", snapshot());
+    assertThat(replay.record().id()).isEqualTo(id);
     assertThat(repository.get(id)).isPresent();
   }
 
   @Test
-  void failedKeyReplaysTheStoredErrorResponse() {
-    UUID id = UUID.randomUUID();
-    repository.begin("key", "fingerprint", id);
-    repository.fail("key", new ErrorOutcome(400, ErrorCode.BANK_REQUEST_INVALID,
-        "Bank rejected the request"));
+  void failedKeyReplaysOnlyTheStoredErrorCode() {
+    Attempt first = repository.begin("key", "fingerprint", snapshot());
+    UUID id = first.paymentId();
+    repository.fail("key", ErrorCode.BANK_REQUEST_INVALID);
 
-    Throwable thrown = catchThrowable(
-        () -> repository.begin("key", "fingerprint", UUID.randomUUID()));
-    assertThat(thrown).isInstanceOf(ReplayedFailureException.class);
-    ErrorOutcome replayed = ((ReplayedFailureException) thrown).failure();
-    assertThat(replayed.status()).isEqualTo(400);
-    assertThat(replayed.errorCode()).isEqualTo("BANK_REQUEST_INVALID");
-    assertThat(replayed.message()).isEqualTo("Bank rejected the request");
+    Attempt replay = repository.begin("key", "fingerprint", snapshot());
+    assertThat(replay.isReplay()).isTrue();
+    assertThat(replay.record()).isNull();
+    assertThat(replay.errorCode()).isEqualTo(ErrorCode.BANK_REQUEST_INVALID);
+    assertThat(jdbc().queryForObject(
+        "SELECT error_code FROM payments WHERE id = ?", String.class, id.toString()))
+        .isEqualTo("BANK_REQUEST_INVALID");
     // A terminal failure has no payment result, so the row is not a retrievable payment.
     assertThat(repository.get(id)).isEmpty();
   }
 
+  @Test
+  void claimRetryableReturnsTheEncryptedSnapshotAndMovesTheRowToProcessing() {
+    Attempt first = repository.begin("key", "fingerprint",
+        new RequestSnapshot("pan-cipher", "cvv-cipher", 4, 2030, "GBP", 1050));
+    repository.markRetryable("key");
+
+    List<RetryCandidate> claimed = repository.claimRetryable();
+
+    assertThat(claimed).hasSize(1);
+    assertThat(claimed.get(0).key()).isEqualTo("key");
+    assertThat(claimed.get(0).paymentId()).isEqualTo(first.paymentId());
+    assertThat(claimed.get(0).snapshot().encryptedCardNumber()).isEqualTo("pan-cipher");
+    assertThat(claimed.get(0).snapshot().encryptedCvv()).isEqualTo("cvv-cipher");
+    assertThat(claimed.get(0).snapshot().amount()).isEqualTo(1050);
+    assertThat(claimed.get(0).retryCount()).isEqualTo(1);
+    // Claimed once: the row is PROCESSING now, so a second pass sees nothing.
+    assertThat(repository.claimRetryable()).isEmpty();
+  }
+
+  @Test
+  void claimRetryableSkipsRowsThatAreNotRetryable() {
+    Attempt completed = repository.begin("completed", "fingerprint", snapshot());
+    repository.complete("completed", record(completed.paymentId()));
+    repository.begin("processing", "fingerprint", snapshot());
+
+    assertThat(repository.claimRetryable()).isEmpty();
+  }
+
+  @Test
+  void claimRetryableSkipsRowsUntilTheirPersistedNextRetryAt() {
+    repository.begin("key", "fingerprint", snapshot());
+    repository.markRetryable("key", 60_000);
+    Instant now = Instant.now();
+
+    assertThat(repository.claimRetryable(now)).isEmpty();
+    assertThat(repository.claimRetryable(now.plusSeconds(61))).hasSize(1);
+  }
+
+  private JdbcTemplate jdbc() {
+    return new JdbcTemplate(database);
+  }
+
+  private RequestSnapshot snapshot() {
+    return snapshot("cipher-pan", 4, 2030, "GBP", 100);
+  }
+
+  private RequestSnapshot snapshot(String encryptedPan, int month, int year, String currency,
+      int amount) {
+    return new RequestSnapshot(encryptedPan, "cipher-cvv", month, year, currency, amount);
+  }
+
   private PaymentRecord record(UUID id) {
-    return record(id, "ciphertext-not-the-pan", 100);
+    return record(id, PaymentStatus.AUTHORIZED, 4, 2030, "GBP", 100);
   }
 
-  private PaymentRecord record(UUID id, String encryptedPan, int amount) {
-    return new PaymentRecord(id, PaymentStatus.AUTHORIZED, "auth-code", 8877,
-        encryptedPan, 4, 2030, "GBP", amount);
-  }
-
-  private PostPaymentResponse response(UUID id) {
-    PostPaymentResponse response = new PostPaymentResponse();
-    response.setId(id);
-    response.setStatus(PaymentStatus.AUTHORIZED);
-    response.setCardNumberLastFour(8877);
-    response.setExpiryMonth(4);
-    response.setExpiryYear(2030);
-    response.setCurrency("GBP");
-    response.setAmount(100);
-    return response;
+  private PaymentRecord record(UUID id, PaymentStatus status, int month, int year, String currency,
+      int amount) {
+    return new PaymentRecord(id, status, "auth-code", 8877, month, year, currency, amount);
   }
 }

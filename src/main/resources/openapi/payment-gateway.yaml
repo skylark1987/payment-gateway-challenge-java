@@ -1,0 +1,333 @@
+openapi: 3.0.3
+info:
+  title: Payment Gateway API
+  description: |
+    Checkout.com engineering assessment: card payment authorization and retrieval.
+
+    This specification is the single source of truth for the wire contract. Java
+    request/response models are generated from it at build time; edit this file,
+    not the generated classes.
+  version: v1
+servers:
+  - url: http://localhost:8090
+    description: Local development
+security:
+  - bearer-jwt: []
+tags:
+  - name: Payments
+    description: Create and retrieve card payments
+paths:
+  /payment:
+    post:
+      tags:
+        - Payments
+      summary: Authorize a card payment
+      description: |
+        Validates merchant input, asks the acquiring bank to authorize, and stores the terminal result.
+        A mandatory Idempotency-Key reserves the attempt: a completed key replays the first response
+        with 200, a still-running attempt gets 409, and a missing key gets 400.
+        Requires the payment_write client role.
+      operationId: processPayment
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: |
+            Required client-generated key; retries with the same key return the first payment
+            instead of calling the bank again.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+          example: order-123
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PostPaymentRequest'
+            examples:
+              authorized:
+                summary: A card ending in an odd digit
+                value:
+                  card_number: "2222405343248877"
+                  expiry_month: 12
+                  expiry_year: 2030
+                  currency: GBP
+                  amount: 100
+                  cvv: "123"
+      responses:
+        '200':
+          description: "Idempotent replay: the first response for a repeated Idempotency-Key, no new payment created"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostPaymentResponse'
+        '201':
+          description: Payment created with Authorized or Declined status
+          headers:
+            Location:
+              description: URL of the created payment resource
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PostPaymentResponse'
+        '400':
+          description: IDEMPOTENCY_KEY_REQUIRED, PAYMENT_REJECTED, MALFORMED_REQUEST or BANK_REQUEST_INVALID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: UNAUTHENTICATED - missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: FORBIDDEN - token lacks payment_write
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: IDEMPOTENCY_KEY_CONFLICT (different body) or IDEMPOTENCY_KEY_IN_PROGRESS (earlier attempt still running)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: BANK_UNAVAILABLE - bank call failed, safe to retry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /payment/{id}:
+    get:
+      tags:
+        - Payments
+      summary: Retrieve a payment
+      description: Returns the stored payment result by id. Requires the payment_read client role.
+      operationId: getPostPaymentEventById
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Payment identifier
+          schema:
+            type: string
+            format: uuid
+          example: 8a2e5f14-8b1e-4a0c-a3d5-0f7c1c9b6f11
+      responses:
+        '200':
+          description: Stored payment result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetPaymentResponse'
+        '400':
+          description: INVALID_PAYMENT_ID - path segment is not a UUID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: UNAUTHENTICATED - missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: FORBIDDEN - token lacks payment_read
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: PAYMENT_NOT_FOUND - unknown id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+components:
+  schemas:
+    PostPaymentRequest:
+      type: object
+      required:
+        - card_number
+        - expiry_month
+        - expiry_year
+        - currency
+        - amount
+        - cvv
+      properties:
+        card_number:
+          type: string
+          format: password
+          pattern: '^[0-9]{14,19}$'
+          description: PAN, 14-19 numeric characters. Marked password so toString masks it.
+          example: "2222405343248877"
+        expiry_month:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 12
+          description: Expiry month, 1-12
+          example: 4
+        expiry_year:
+          type: integer
+          format: int32
+          minimum: 1
+          description: Four-digit expiry year, must be in the future
+          example: 2030
+        currency:
+          type: string
+          pattern: '^\s*[A-Za-z]{3}\s*$'
+          description: ISO 4217 currency code; supported values are EUR, GBP and USD. Surrounding whitespace is tolerated and normalized.
+          example: GBP
+        amount:
+          type: integer
+          format: int32
+          minimum: 1
+          description: Amount in minor currency units, integer
+          example: 1050
+        cvv:
+          type: string
+          format: password
+          pattern: '^[0-9]{3,4}$'
+          description: Card verification value, 3-4 numeric characters. Marked password so toString masks it.
+          example: "123"
+      description: Merchant payment request. Card number and CVV are strings to preserve leading zeros.
+    PostPaymentResponse:
+      type: object
+      required:
+        - id
+        - status
+        - cardNumberLastFour
+        - expiryMonth
+        - expiryYear
+        - currency
+        - amount
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Payment identifier used for retrieval
+          example: 8a2e5f14-8b1e-4a0c-a3d5-0f7c1c9b6f11
+        status:
+          $ref: '#/components/schemas/PaymentStatus'
+        cardNumberLastFour:
+          type: integer
+          format: int32
+          description: Last four digits of the card number
+          example: 8877
+        expiryMonth:
+          type: integer
+          format: int32
+          description: Expiry month
+          example: 4
+        expiryYear:
+          type: integer
+          format: int32
+          description: Expiry year
+          example: 2030
+        currency:
+          type: string
+          description: ISO 4217 currency code
+          example: GBP
+        amount:
+          type: integer
+          format: int32
+          description: Amount in minor currency units
+          example: 1050
+      description: Public payment result. The full PAN, CVV and bank authorization code are never exposed.
+    GetPaymentResponse:
+      type: object
+      required:
+        - id
+        - status
+        - cardNumberLastFour
+        - expiryMonth
+        - expiryYear
+        - currency
+        - amount
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Payment identifier used for retrieval
+          example: 8a2e5f14-8b1e-4a0c-a3d5-0f7c1c9b6f11
+        status:
+          $ref: '#/components/schemas/PaymentStatus'
+        cardNumberLastFour:
+          type: integer
+          format: int32
+          description: Last four digits of the card number
+          example: 8877
+        expiryMonth:
+          type: integer
+          format: int32
+          description: Expiry month
+          example: 4
+        expiryYear:
+          type: integer
+          format: int32
+          description: Expiry year
+          example: 2030
+        currency:
+          type: string
+          description: ISO 4217 currency code
+          example: GBP
+        amount:
+          type: integer
+          format: int32
+          description: Amount in minor currency units
+          example: 1050
+      description: Stored payment result. The full PAN, CVV and bank authorization code are never exposed.
+    PaymentStatus:
+      type: string
+      description: Terminal result of a payment. Mapped to the existing Java enum via importMappings.
+      enum:
+        - Authorized
+        - Declined
+        - Rejected
+      example: Authorized
+    ErrorCode:
+      type: string
+      description: Stable machine-readable error code. Mapped to the existing Java enum via importMappings.
+      enum:
+        - PAYMENT_REJECTED
+        - IDEMPOTENCY_KEY_REQUIRED
+        - IDEMPOTENCY_KEY_CONFLICT
+        - IDEMPOTENCY_KEY_IN_PROGRESS
+        - PAYMENT_NOT_FOUND
+        - INVALID_PAYMENT_ID
+        - MALFORMED_REQUEST
+        - UNAUTHENTICATED
+        - FORBIDDEN
+        - BANK_UNAVAILABLE
+        - RETRY_EXHAUSTED
+        - BANK_REQUEST_INVALID
+        - UNEXPECTED_ERROR
+      example: BANK_UNAVAILABLE
+    ErrorResponse:
+      type: object
+      required:
+        - errorCode
+        - message
+      properties:
+        errorCode:
+          $ref: '#/components/schemas/ErrorCode'
+        message:
+          type: string
+          description: Human-readable message; generic for bank and unexpected failures to avoid leaking details
+          example: Payment could not be processed, please retry later
+      description: Uniform error response for every 4xx/5xx failure. The code is stable; the message may change.
+  securitySchemes:
+    bearer-jwt:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Keycloak-issued JWT. POST /payment needs payment_write; GET /payment/{id} needs payment_read.

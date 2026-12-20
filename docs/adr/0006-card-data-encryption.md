@@ -1,4 +1,4 @@
-# 0006 — Encrypt stored PAN with AES-GCM; never store CVV
+# 0006 — Encrypt stored PAN and CVV with AES-GCM
 
 - Date: 2026-12-10
 - Status: Accepted
@@ -12,9 +12,9 @@ dispute/reconciliation flow cannot identify the exact card.
 
 ## Decision
 
-Store the PAN as **AES-256-GCM ciphertext** in `PaymentRecord.encryptedCardNumber` via
-`util/CardDataCipher`; that ciphertext is what `PaymentsRepository` writes to
-`payments.encrypted_card_number`:
+Store the PAN as **AES-256-GCM ciphertext** in `payments.encrypted_card_number` via
+`util/CardDataCipher`. `PaymentsRepository.begin` writes it once with the reservation
+`RequestSnapshot`, before the bank call; `PaymentRecord` no longer carries the PAN:
 
 - 32-byte key supplied by `PAYMENT_CARD_ENCRYPTION_KEY`; a dev default exists for local runs only.
 - Fresh random 12-byte nonce per encryption, prepended to the ciphertext and stored in the same
@@ -23,12 +23,17 @@ Store the PAN as **AES-256-GCM ciphertext** in `PaymentRecord.encryptedCardNumbe
   corrupted data.
 - `cardNumberLastFour` stays in the clear for display; the API path never decrypts.
 
-**CVV is still never stored.** PCI DSS forbids retaining sensitive authentication data after
-authorization, encrypted or not. Field encryption does not relax that rule.
+**CVV is stored only as AES-GCM ciphertext in the reservation snapshot** (`payments.encrypted_cvv`),
+so a background worker can rebuild the bank request for a timeout retry without the client present.
+PCI DSS forbids retaining sensitive authentication data after authorization even encrypted, so this
+is a deliberate relaxation for this in-memory exercise; a production system would use a short-lived,
+audited store instead. The PAN is encrypted exactly once at reservation and that ciphertext is the
+single copy written to `payments.encrypted_card_number` — no second GCM pass and no duplicate PAN
+field on `PaymentRecord`.
 
-Decryption is exposed only through `PaymentGatewayService.getCardNumberForReconciliation(id)`, an
-internal helper with **no controller mapping**. Emitting a decrypted PAN over HTTP would undo the
-benefit of encrypting it at rest.
+Decryption happens in memory only when rebuilding a bank request for a worker retry. There is no
+service method or endpoint that returns a decrypted PAN to a caller; emitting one over HTTP would
+undo the benefit of encrypting it at rest.
 
 ## Consequences
 

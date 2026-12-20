@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.checkout.payment.gateway.configuration.PaymentProperties;
 import com.checkout.payment.gateway.model.PostPaymentRequest;
+import jakarta.validation.Validation;
+import jakarta.validation.Validator;
 import java.time.Clock;
 import java.time.YearMonth;
 import java.util.List;
@@ -12,12 +14,14 @@ import org.junit.jupiter.api.Test;
 class PaymentRequestValidatorTest {
 
   private final PaymentRequestValidator validator = new PaymentRequestValidator(
+      beanValidator(),
       List.of(
-          new CardNumberRule(),
           new ExpiryRule(Clock.systemUTC()),
-          new CurrencyRule(new PaymentProperties(List.of("EUR", "GBP", "USD"))),
-          new AmountRule(),
-          new CvvRule()));
+          new CurrencyRule(new PaymentProperties(List.of("EUR", "GBP", "USD")))));
+
+  private static Validator beanValidator() {
+    return Validation.buildDefaultValidatorFactory().getValidator();
+  }
 
   @Test
   void acceptsValidRequest() {
@@ -63,10 +67,12 @@ class PaymentRequestValidatorTest {
   }
 
   @Test
-  void validatesCurrencyAgainstThreeSupportedCodes() {
+  void validatesCurrencyAgainstThreeConfiguredCodes() {
     assertThat(validator.validate(requestWithCurrency(" gbp "))).isEmpty();
     assertThat(validator.validate(requestWithCurrency("gbp"))).isEmpty();
     assertThat(validator.validate(requestWithCurrency("XYZ")))
+        .contains("Unsupported currency; supported codes are EUR, GBP, USD");
+    assertThat(validator.validate(requestWithCurrency("JPY")))
         .contains("Unsupported currency; supported codes are EUR, GBP, USD");
     assertThat(validator.validate(requestWithCurrency("POUND")))
         .contains("Currency must be a 3-letter ISO currency code");

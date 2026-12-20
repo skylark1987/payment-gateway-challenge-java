@@ -12,12 +12,13 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.checkout.payment.gateway.client.BankClient;
-import com.checkout.payment.gateway.model.BankPaymentRequest;
-import com.checkout.payment.gateway.model.BankPaymentResponse;
+import com.checkout.payment.gateway.bank.model.BankPaymentRequest;
+import com.checkout.payment.gateway.bank.model.BankPaymentResponse;
 import com.jayway.jsonpath.JsonPath;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -99,6 +100,7 @@ class SecurityIntegrationTest {
   void writeRoleAuthorizesPayment() throws Exception {
     mvc.perform(post("/payment")
             .header("Authorization", "Bearer write-token")
+            .header("Idempotency-Key", UUID.randomUUID().toString())
             .contentType(MediaType.APPLICATION_JSON)
             .content(body()))
         .andExpect(status().isCreated())
@@ -133,6 +135,7 @@ class SecurityIntegrationTest {
   void readRoleCanReadPayment() throws Exception {
     String response = mvc.perform(post("/payment")
             .header("Authorization", "Bearer write-token")
+            .header("Idempotency-Key", UUID.randomUUID().toString())
             .contentType(MediaType.APPLICATION_JSON)
             .content(body()))
         .andExpect(status().isCreated())
@@ -148,6 +151,7 @@ class SecurityIntegrationTest {
   void writeRoleCannotReadPayment() throws Exception {
     String response = mvc.perform(post("/payment")
             .header("Authorization", "Bearer write-token")
+            .header("Idempotency-Key", UUID.randomUUID().toString())
             .contentType(MediaType.APPLICATION_JSON)
             .content(body()))
         .andExpect(status().isCreated())
