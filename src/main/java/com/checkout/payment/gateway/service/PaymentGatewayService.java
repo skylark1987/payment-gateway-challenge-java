@@ -15,6 +15,7 @@ import com.checkout.payment.gateway.repository.PaymentsRepository;
 import com.checkout.payment.gateway.repository.PaymentsRepository.Attempt;
 import com.checkout.payment.gateway.repository.PaymentsRepository.RequestSnapshot;
 import com.checkout.payment.gateway.util.CardDataCipher;
+import com.checkout.payment.gateway.util.CardNumberMasker;
 import com.checkout.payment.gateway.util.CurrencyNormalizer;
 import com.checkout.payment.gateway.util.RequestFingerprinter;
 import com.checkout.payment.gateway.validation.PaymentRequestValidator;
@@ -123,10 +124,19 @@ public class PaymentGatewayService {
     return new RequestSnapshot(
         request.getCardNumber() == null ? null : cardDataCipher.encrypt(request.getCardNumber()),
         request.getCvv() == null ? null : cardDataCipher.encrypt(request.getCvv()),
+        lastFourOf(request.getCardNumber()),
         request.getExpiryMonth() == null ? 0 : request.getExpiryMonth(),
         request.getExpiryYear() == null ? 0 : request.getExpiryYear(),
         request.getCurrency() == null ? null : CurrencyNormalizer.normalize(request.getCurrency()),
         request.getAmount() == null ? 0 : request.getAmount());
+  }
+
+  private int lastFourOf(String cardNumber) {
+    if (cardNumber == null || cardNumber.length() < 4) {
+      return 0;
+    }
+    String lastFour = cardNumber.substring(cardNumber.length() - 4);
+    return lastFour.matches("[0-9]{4}") ? CardNumberMasker.lastFourAsNumber(cardNumber) : 0;
   }
 
   /** The payment body plus whether it came from a completed prior attempt. */

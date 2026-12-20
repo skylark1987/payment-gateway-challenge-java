@@ -1,4 +1,4 @@
-package com.checkout.payment.gateway.currency;
+package com.checkout.payment.gateway.util;
 
 import com.neovisionaries.i18n.CurrencyCode;
 import java.util.Optional;

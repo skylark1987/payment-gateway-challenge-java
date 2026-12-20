@@ -77,13 +77,17 @@ class PaymentsRepositoryTest {
   }
 
   @Test
-  void unknownIdIsEmptyUntilComplete() {
+  void pendingIdIsReadableBeforeComplete() {
     Attempt attempt = repository.begin("complete-key", "fingerprint", snapshot());
     UUID id = attempt.paymentId();
-    assertThat(repository.get(id)).isEmpty();
+    assertThat(repository.get(id)).hasValueSatisfying(stored -> {
+      assertThat(stored.status()).isEqualTo(PaymentStatus.PENDING);
+      assertThat(stored.cardNumberLastFour()).isEqualTo(8877);
+    });
 
     repository.complete("complete-key", record(id));
     assertThat(repository.get(id)).hasValueSatisfying(stored -> {
+      assertThat(stored.status()).isEqualTo(PaymentStatus.AUTHORIZED);
       assertThat(stored.amount()).isEqualTo(100);
       assertThat(stored.currency()).isEqualTo("GBP");
     });
@@ -117,7 +121,7 @@ class PaymentsRepositoryTest {
     // A client retry never claims the row: it gets 409 and the worker owns the retry.
     assertThatThrownBy(() -> repository.begin("key", "fingerprint", snapshot()))
         .isInstanceOf(IdempotencyInProgressException.class);
-    List<RetryCandidate> claimed = repository.claimRetryable();
+    List<RetryCandidate> claimed = repository.claimRetryable(Instant.now().plusSeconds(1));
     assertThat(claimed).hasSize(1);
     assertThat(claimed.get(0).paymentId()).isEqualTo(first.paymentId());
   }
@@ -159,7 +163,7 @@ class PaymentsRepositoryTest {
       throws InterruptedException {
     ready.countDown();
     go.await(5, TimeUnit.SECONDS);
-    if (!repository.claimRetryable().isEmpty()) {
+    if (!repository.claimRetryable(Instant.now().plusSeconds(1)).isEmpty()) {
       owners.incrementAndGet();
     }
     return null;
@@ -169,8 +173,9 @@ class PaymentsRepositoryTest {
   void paymentOutcomeAndIdempotencyStateShareTheSameRow() {
     Attempt first = repository.begin("key", "fingerprint", snapshot());
     UUID id = first.paymentId();
-    // A reservation is only a placeholder until the bank answers: it is not a payment yet.
-    assertThat(repository.get(id)).isEmpty();
+    // A reservation is a known payment with a Pending public status until the bank answers.
+    assertThat(repository.get(id)).hasValueSatisfying(stored ->
+        assertThat(stored.status()).isEqualTo(PaymentStatus.PENDING));
 
     // The reservation stays intact while the bank call is in flight.
     assertThatThrownBy(() -> repository.begin("key", "fingerprint", snapshot()))
@@ -197,23 +202,25 @@ class PaymentsRepositoryTest {
     assertThat(jdbc().queryForObject(
         "SELECT error_code FROM payments WHERE id = ?", String.class, id.toString()))
         .isEqualTo("BANK_REQUEST_INVALID");
-    // A terminal failure has no payment result, so the row is not a retrievable payment.
-    assertThat(repository.get(id)).isEmpty();
+    // A terminal failure is still a known payment, projected as Rejected.
+    assertThat(repository.get(id)).hasValueSatisfying(stored ->
+        assertThat(stored.status()).isEqualTo(PaymentStatus.REJECTED));
   }
 
   @Test
   void claimRetryableReturnsTheEncryptedSnapshotAndMovesTheRowToProcessing() {
     Attempt first = repository.begin("key", "fingerprint",
-        new RequestSnapshot("pan-cipher", "cvv-cipher", 4, 2030, "GBP", 1050));
+        new RequestSnapshot("pan-cipher", "cvv-cipher", 8877, 4, 2030, "GBP", 1050));
     repository.markRetryable("key");
 
-    List<RetryCandidate> claimed = repository.claimRetryable();
+    List<RetryCandidate> claimed = repository.claimRetryable(Instant.now().plusSeconds(1));
 
     assertThat(claimed).hasSize(1);
     assertThat(claimed.get(0).key()).isEqualTo("key");
     assertThat(claimed.get(0).paymentId()).isEqualTo(first.paymentId());
     assertThat(claimed.get(0).snapshot().encryptedCardNumber()).isEqualTo("pan-cipher");
     assertThat(claimed.get(0).snapshot().encryptedCvv()).isEqualTo("cvv-cipher");
+    assertThat(claimed.get(0).snapshot().cardNumberLastFour()).isEqualTo(8877);
     assertThat(claimed.get(0).snapshot().amount()).isEqualTo(1050);
     assertThat(claimed.get(0).retryCount()).isEqualTo(1);
     // Claimed once: the row is PROCESSING now, so a second pass sees nothing.
@@ -249,7 +256,7 @@ class PaymentsRepositoryTest {
 
   private RequestSnapshot snapshot(String encryptedPan, int month, int year, String currency,
       int amount) {
-    return new RequestSnapshot(encryptedPan, "cipher-cvv", month, year, currency, amount);
+    return new RequestSnapshot(encryptedPan, "cipher-cvv", 8877, month, year, currency, amount);
   }
 
   private PaymentRecord record(UUID id) {

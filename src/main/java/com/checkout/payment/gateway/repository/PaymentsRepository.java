@@ -22,12 +22,13 @@ import org.springframework.stereotype.Repository;
  * The only repository: owns every column of the single H2 {@code payments} row, keyed by the payment
  * id generated before the bank call.
  *
- * <p>The repository stores state, not public responses. On success it writes the internal
- * {@link PaymentRecord} fields, authorization code included; on a terminal failure it stores only
- * the {@link ErrorCode} name. A replay is therefore reconstructed from those columns:
- * a COMPLETED row becomes a {@link PaymentRecord} that the service maps to a response, and a FAILED
- * row yields its error code for the service to translate into the right error response. No DTO or
- * JSON is persisted, so changing the public contract never requires migrating stored data.
+ * <p>The repository stores state, not public responses. Every row carries a public
+ * {@link PaymentStatus}: PENDING at reservation, AUTHORIZED/DECLINED on success, and REJECTED on a
+ * terminal failure, whose {@link ErrorCode} is also stored for replay. A replay is reconstructed
+ * from those columns: a COMPLETED row becomes a {@link PaymentRecord} that the service maps to a
+ * response, and a FAILED row yields its error code for the service to translate into the right
+ * error response. No DTO or JSON is persisted, so changing the public contract never requires
+ * migrating stored data.
  *
  * <p>PAN/CVV and the other request fields are written once by {@link #begin} as an encrypted
  * {@link RequestSnapshot} and are never rewritten after the bank call. The idempotency columns are
@@ -59,12 +60,12 @@ public class PaymentsRepository {
     this.jdbc = jdbc;
   }
 
-  /** Returns the internal payment record; reservations and terminal failures are hidden. */
+  /** Returns the payment record for any existing id, including pending and failed rows. */
   public Optional<PaymentRecord> get(UUID id) {
     List<PaymentRecord> records = jdbc.query("""
         SELECT id, payment_status, authorization_code, card_number_last_four,
                expiry_month, expiry_year, currency, amount
-        FROM payments WHERE id = ? AND payment_status IS NOT NULL
+        FROM payments WHERE id = ?
         """, (rs, rowNum) -> new PaymentRecord(
         UUID.fromString(rs.getString("id")),
         PaymentStatus.fromName(rs.getString("payment_status")),
@@ -87,9 +88,10 @@ public class PaymentsRepository {
     }
   }
 
-  /** Encrypted snapshot of the request, stored at reservation so a background retry can rebuild it. */
-  public record RequestSnapshot(String encryptedCardNumber, String encryptedCvv, int expiryMonth,
-                                int expiryYear, String currency, int amount) {
+  /** Request snapshot stored at reservation so a background retry can rebuild it. */
+  public record RequestSnapshot(String encryptedCardNumber, String encryptedCvv,
+                                int cardNumberLastFour, int expiryMonth, int expiryYear,
+                                String currency, int amount) {
   }
 
   /** A RETRYABLE row claimed by a background worker, carrying what it needs to re-authorize. */
@@ -111,10 +113,12 @@ public class PaymentsRepository {
     try {
       jdbc.update("""
               INSERT INTO payments (id, idempotency_key, request_fingerprint, idempotency_state,
-                  encrypted_card_number, encrypted_cvv, expiry_month, expiry_year, currency, amount)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  payment_status, card_number_last_four, encrypted_card_number, encrypted_cvv,
+                  expiry_month, expiry_year, currency, amount)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
               """,
           paymentId.toString(), key, fingerprint, IdempotencyState.PROCESSING.name(),
+          PaymentStatus.PENDING.getName(), snapshot.cardNumberLastFour(),
           snapshot.encryptedCardNumber(), snapshot.encryptedCvv(), snapshot.expiryMonth(),
           snapshot.expiryYear(), snapshot.currency(), snapshot.amount());
       LOG.info("payment.idempotency.reserved key={} idempotency_state=PROCESSING", key);
@@ -140,7 +144,7 @@ public class PaymentsRepository {
     List<RetryCandidate> claimed = new ArrayList<>();
     List<RetryCandidate> candidates = jdbc.query("""
             SELECT idempotency_key, id, encrypted_card_number, encrypted_cvv,
-                   expiry_month, expiry_year, currency, amount, retry_count
+                   card_number_last_four, expiry_month, expiry_year, currency, amount, retry_count
             FROM payments
             WHERE idempotency_state = ? AND (next_retry_at IS NULL OR next_retry_at <= ?)
             """, (rs, index) -> new RetryCandidate(
@@ -149,6 +153,7 @@ public class PaymentsRepository {
             new RequestSnapshot(
                 rs.getString("encrypted_card_number"),
                 rs.getString("encrypted_cvv"),
+                rs.getInt("card_number_last_four"),
                 rs.getInt("expiry_month"),
                 rs.getInt("expiry_year"),
                 rs.getString("currency"),
@@ -274,13 +279,14 @@ public class PaymentsRepository {
         key, nextRetryAt);
   }
 
-  /** Stores only the terminal error code; the service decides which response it maps to. */
+  /** Stores the terminal Rejected status and error code; the service maps the code to a response. */
   public void fail(String key, ErrorCode errorCode) {
     int updated = jdbc.update("""
-            UPDATE payments SET idempotency_state = ?, error_code = ?, next_retry_at = NULL
+            UPDATE payments SET idempotency_state = ?, payment_status = ?, error_code = ?,
+                next_retry_at = NULL
             WHERE idempotency_key = ? AND idempotency_state = ?
             """,
-        IdempotencyState.FAILED.name(), errorCode.name(), key,
+        IdempotencyState.FAILED.name(), PaymentStatus.REJECTED.getName(), errorCode.name(), key,
         IdempotencyState.PROCESSING.name());
     if (updated != 1) {
       LOG.warn("payment.idempotency.fail_skipped key={} expected=PROCESSING updated={}", key,

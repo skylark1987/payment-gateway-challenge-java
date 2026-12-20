@@ -1,4 +1,4 @@
-package com.checkout.payment.gateway.currency;
+package com.checkout.payment.gateway.util;
 
 import static org.assertj.core.api.Assertions.assertThat;
 

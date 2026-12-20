@@ -288,8 +288,9 @@ components:
       description: Stored payment result. The full PAN, CVV and bank authorization code are never exposed.
     PaymentStatus:
       type: string
-      description: Terminal result of a payment. Mapped to the existing Java enum via importMappings.
+      description: Public projection of the payment lifecycle. Mapped to the existing Java enum via importMappings.
       enum:
+        - Pending
         - Authorized
         - Declined
         - Rejected

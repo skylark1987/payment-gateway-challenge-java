@@ -1,7 +1,7 @@
 package com.checkout.payment.gateway.configuration;
 
-import com.checkout.payment.gateway.currency.CurrencySupport;
 import com.checkout.payment.gateway.util.CurrencyNormalizer;
+import com.checkout.payment.gateway.util.CurrencySupport;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;

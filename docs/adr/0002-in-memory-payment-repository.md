@@ -20,14 +20,15 @@ mandatory `idempotency_key` is a unique, non-null column on the same row. A sing
 owns all columns: `begin` inserts the row, the encrypted snapshot and the generated id in one step;
 `complete` is a conditional `UPDATE ... WHERE state = 'PROCESSING'` that writes only the payment
 outcome columns plus the terminal state, so a late result cannot overwrite a row claimed by another
-attempt; `get` reconstructs the record, including `PaymentStatus` from its wire name, and ignores
-reservation-only rows that have no status yet. `markRetryable`/`fail` own the remaining transitions
-of that same row. `claimRetryable` counts a real worker attempt by incrementing `retry_count` in the
+attempt; `get` reconstructs the record for any existing id, including `PaymentStatus` from its wire
+name. `begin` writes `Pending` and the masked last four so an in-flight id is retrievable, and `fail`
+writes `Rejected` with the error code. `markRetryable`/`fail` own the remaining transitions of that
+same row. `claimRetryable` counts a real worker attempt by incrementing `retry_count` in the
 same conditional UPDATE that moves `RETRYABLE → PROCESSING`; the next transient failure persists
 `next_retry_at` on the row, so only due rows are claimed and a specific payment's schedule survives a
 worker restart. When the budget is gone, `fail` stores `RETRY_EXHAUSTED` like any other terminal code.
-A terminal failure is kept as `FAILED` with only its `ErrorCode` name, so a retry can replay it; no
-row is ever released or deleted. No response body is stored at all: a `COMPLETED` replay is rebuilt
+A terminal failure is kept as `FAILED` with `Rejected` and its `ErrorCode` name, so a retry can replay
+it; no row is ever released or deleted. No response body is stored at all: a `COMPLETED` replay is rebuilt
 from the row's payment columns into a `PaymentRecord` and mapped to a DTO by the service, and a
 `FAILED` replay carries just the code for the web layer to render.
 

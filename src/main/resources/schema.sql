@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS payments (
     retry_count            INT NOT NULL DEFAULT 0,
     next_retry_at          TIMESTAMP NULL,
     error_code             VARCHAR(64),
-    payment_status         VARCHAR(16),
+    payment_status         VARCHAR(16) DEFAULT 'Pending',
     authorization_code     VARCHAR(255),
     card_number_last_four  INT,
     encrypted_card_number  CLOB,

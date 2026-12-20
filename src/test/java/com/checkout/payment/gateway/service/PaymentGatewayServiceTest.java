@@ -322,6 +322,17 @@ class PaymentGatewayServiceTest {
   }
 
   @Test
+  void mapsPendingRecordToPublicResponseOnGet() {
+    UUID id = UUID.randomUUID();
+    doReturn(Optional.of(record(PaymentStatus.PENDING, id)))
+        .when(repository).get(id);
+
+    GetPaymentResponse response = service.getPaymentById(id);
+    assertThat(response.getStatus()).isEqualTo(PaymentStatus.PENDING);
+    assertThat(response.getCardNumberLastFour()).isEqualTo(8877);
+  }
+
+  @Test
   void throwsWhenPaymentIsNotFound() {
     UUID id = UUID.randomUUID();
     doReturn(Optional.empty()).when(repository).get(id);

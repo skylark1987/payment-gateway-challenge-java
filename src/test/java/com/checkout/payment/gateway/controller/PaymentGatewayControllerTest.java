@@ -89,7 +89,7 @@ class PaymentGatewayControllerTest {
     String key = UUID.randomUUID().toString();
     UUID id = paymentsRepository.begin(key, "fingerprint",
         new PaymentsRepository.RequestSnapshot(
-            cardDataCipher.encrypt(VALID_CARD), "cipher-cvv", 12, 2030, "USD", 10)).paymentId();
+            cardDataCipher.encrypt(VALID_CARD), "cipher-cvv", 4321, 12, 2030, "USD", 10)).paymentId();
 
     PaymentRecord record = new PaymentRecord(
         id, PaymentStatus.AUTHORIZED, "auth-code", 4321, 12, 2030, "USD", 10);
@@ -105,6 +105,21 @@ class PaymentGatewayControllerTest {
         .andExpect(jsonPath("$.currency").value("USD"))
         .andExpect(jsonPath("$.amount").value(10))
         .andExpect(content().string(not(containsString("auth-code"))));
+  }
+
+  @Test
+  void whenPaymentIsStillPendingThenGetReturnsPendingStatus() throws Exception {
+    UUID id = paymentsRepository.begin(UUID.randomUUID().toString(), "fingerprint",
+        new PaymentsRepository.RequestSnapshot(
+            cardDataCipher.encrypt(VALID_CARD), "cipher-cvv", 8877, 12, 2030, "USD", 10))
+        .paymentId();
+
+    mvc.perform(get("/payment/" + id))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.id").value(id.toString()))
+        .andExpect(jsonPath("$.status").value("Pending"))
+        .andExpect(jsonPath("$.cardNumberLastFour").value(8877))
+        .andExpect(jsonPath("$.amount").value(10));
   }
 
   @Test

@@ -4,11 +4,13 @@ import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonValue;
 
 /**
- * Terminal outcomes of a payment. AUTHORIZED/DECLINED come from the bank's boolean answer;
- * REJECTED is set at the gateway boundary when validation fails, so no payment id is stored for it.
- * The wire value comes from {@link #getName()} via {@code @JsonValue}, not the enum constant name.
+ * Public projection of a payment's lifecycle. PENDING is written when the row is reserved and is
+ * replaced by AUTHORIZED/DECLINED from the bank's boolean answer, or by REJECTED on a terminal
+ * gateway failure. The wire value comes from {@link #getName()} via {@code @JsonValue}, not the
+ * enum constant name.
  */
 public enum PaymentStatus {
+  PENDING("Pending"),
   AUTHORIZED("Authorized"),
   DECLINED("Declined"),
   REJECTED("Rejected");
