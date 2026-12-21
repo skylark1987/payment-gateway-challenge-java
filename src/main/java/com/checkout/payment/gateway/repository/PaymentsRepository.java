@@ -238,11 +238,11 @@ public class PaymentsRepository {
     int updated = jdbc.update("""
             UPDATE payments
             SET idempotency_state = ?, payment_status = ?, authorization_code = ?,
-                card_number_last_four = ?, next_retry_at = NULL
+                next_retry_at = NULL
             WHERE idempotency_key = ? AND idempotency_state = ?
             """,
         IdempotencyState.COMPLETED.name(), payment.status().getName(), payment.authorizationCode(),
-        payment.cardNumberLastFour(), key, IdempotencyState.PROCESSING.name());
+        key, IdempotencyState.PROCESSING.name());
     if (updated != 1) {
       LOG.warn("payment.idempotency.complete_skipped key={} expected=PROCESSING updated={}", key,
           updated);
