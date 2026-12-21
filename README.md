@@ -45,7 +45,7 @@ sequenceDiagram
     alt key missing or blank
         Service-->>Client: 400 IDEMPOTENCY_KEY_REQUIRED (nothing reserved)
     else key completed
-        Note over Repository,Service: COMPLETED row rebuilds PaymentRecord; service maps it via PaymentResponseFactory
+        Note over Repository,Service: COMPLETED row rebuilds PaymentRecord, service maps it via PaymentResponseFactory
         Service-->>Controller: replayed response + replayed=true (same id, no bank call)
         Controller-->>Client: 200 OK with the original response (no new resource)
     else key still processing
@@ -82,7 +82,7 @@ sequenceDiagram
                 Note over Processor: H2 row becomes FAILED with only the error code stored
                 Service-->>Client: 400 BANK_REQUEST_INVALID
                 Client->>Service: retry with same Idempotency-Key + body
-                Note over Service: FAILED replays the stored error code; bank is not called
+                Note over Service: FAILED replays the stored error code, bank is not called
                 Service-->>Client: same 400 error
             end
         end
