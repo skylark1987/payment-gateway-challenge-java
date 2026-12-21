@@ -141,7 +141,7 @@ class PaymentGatewayServiceTest {
   }
 
   @Test
-  void rejectsInvalidRequestWithoutCallingBank() {
+  void rejectsInvalidRequestWithoutReservingTheKeyOrCallingBank() {
     PostPaymentRequest request = request();
     when(validator.validate(request))
         .thenReturn(Optional.of("CVV must contain 3 or 4 numeric characters"));
@@ -149,9 +149,8 @@ class PaymentGatewayServiceTest {
     assertThatThrownBy(() -> service.processPayment(request, "rejected-key"))
         .isInstanceOf(PaymentRejectedException.class);
 
-    // The key is reserved and moves to FAILED, but the bank is never called.
-    verify(repository).fail(eq("rejected-key"), any());
-    verifyNoInteractions(processor);
+    // Validation runs before the idempotency table: nothing is reserved and the bank is untouched.
+    verifyNoInteractions(repository, processor);
   }
 
   @Test
@@ -245,21 +244,20 @@ class PaymentGatewayServiceTest {
   }
 
   @Test
-  void terminalFailureIsStoredAndReplayedOnRetry() {
+  void validationFailureIsStatelessAndRetryWithSameKeyRevalidates() {
     PostPaymentRequest request = request();
     when(validator.validate(request)).thenReturn(Optional.of("Invalid CVV"));
 
     assertThatThrownBy(() -> service.processPayment(request, "rejected-key"))
         .isInstanceOf(PaymentRejectedException.class);
-
-    ReplayedFailureException replay = catchThrowableOfType(
-        () -> service.processPayment(request, "rejected-key"), ReplayedFailureException.class);
-    assertThat(replay).isNotNull();
-    assertThat(replay.errorCode()).isEqualTo(ErrorCode.PAYMENT_REJECTED);
-    // Only the code is stored; the validation message is not replayed verbatim.
+    // Nothing was reserved: a retry with the same key runs validation again and is rejected again,
+    // so the key is free for a corrected body.
+    assertThatThrownBy(() -> service.processPayment(request, "rejected-key"))
+        .isInstanceOf(PaymentRejectedException.class);
     assertThat(jdbcTemplate().queryForObject(
-        "SELECT error_code FROM payments WHERE idempotency_key = ?", String.class, "rejected-key"))
-        .isEqualTo("PAYMENT_REJECTED");
+        "SELECT COUNT(*) FROM payments WHERE idempotency_key = ?", Integer.class, "rejected-key"))
+        .isZero();
+    verify(validator, times(2)).validate(request);
     verifyNoInteractions(processor);
   }
 

@@ -1,6 +1,5 @@
 package com.checkout.payment.gateway.service;
 
-import com.checkout.payment.gateway.enums.ErrorCode;
 import com.checkout.payment.gateway.exception.EventProcessingException;
 import com.checkout.payment.gateway.exception.IdempotencyKeyRequiredException;
 import com.checkout.payment.gateway.exception.PaymentRejectedException;
@@ -38,8 +37,8 @@ import org.springframework.stereotype.Service;
  *
  * <p>Validation belongs here, not in the processor, because a background retry reuses the snapshot
  * that was already validated on the first attempt and must not validate again. A validation failure
- * is terminal, so it is stored as FAILED with only its error code and replayed on the next request
- * with the same key. The reservation also stores an encrypted snapshot (PAN + CVV) so the worker can
+ * is rejected immediately and never reserves the key: no row is written, so a corrected retry can
+ * reuse the same key. The reservation stores an encrypted snapshot (PAN + CVV) so the worker can
  * rebuild the bank request with no client present. No response DTO is ever persisted: a replay is
  * rebuilt from the row's payment columns, or translated from its stored error code.
  */
@@ -82,13 +81,18 @@ public class PaymentGatewayService {
     if (idempotencyKey == null || idempotencyKey.isBlank()) {
       throw new IdempotencyKeyRequiredException();
     }
+    // Validate before touching the idempotency table. A rejection reserves nothing, so no row is
+    // written and the same key stays available for a corrected retry. The bank is never called.
+    Optional<String> error = validator.validate(request);
+    if (error.isPresent()) {
+      LOG.info("payment.rejected error={}", error.get());
+      throw new PaymentRejectedException(error.get());
+    }
     // The fingerprint is computed here but never logged: it is a one-way hash of the six request
     // fields, used only to tell "same retry" from "same key, different body".
     String fingerprint = RequestFingerprinter.fingerprint(request);
     // Persist an encrypted copy of the fields needed to rebuild the bank request before the bank
-    // call, so a timeout/lost response can be retried with no client present. The snapshot must be
-    // built before validation because a rejected request is stored as FAILED for replay; missing
-    // fields therefore get placeholders and never reach the cipher or the bank.
+    // call, so a timeout/lost response can be retried with no client present.
     RequestSnapshot snapshot = snapshotOf(request);
     // The H2 unique key decides ownership atomically. A concurrent retry neither waits nor
     // reaches the bank; it gets 409 IDEMPOTENCY_KEY_IN_PROGRESS.
@@ -101,42 +105,21 @@ public class PaymentGatewayService {
       }
       return new PaymentOutcome(responseFactory.toResponse(attempt.record()), true);
     }
-    // Validate only on the client path. The row is already reserved, so a rejection is terminal
-    // and must be stored for replay; the bank is never called.
-    Optional<String> error = validator.validate(request);
-    if (error.isPresent()) {
-      LOG.info("payment.rejected error={}", error.get());
-      PaymentRejectedException rejected = new PaymentRejectedException(error.get());
-      repository.fail(idempotencyKey, ErrorCode.PAYMENT_REJECTED);
-      throw rejected;
-    }
     PaymentRecord record = processor.authorize(
         idempotencyKey, attempt.paymentId(), request);
     return new PaymentOutcome(responseFactory.toResponse(record), false);
   }
 
-  /**
-   * Reads the request without assuming schema validation has run. A schema-invalid request gets
-   * placeholders for the missing fields; the row is immediately marked FAILED and is never
-   * retried, so no placeholder is ever sent to the bank.
-   */
+  /** Builds the retry snapshot from an already-validated request; every field is present. */
   private RequestSnapshot snapshotOf(PostPaymentRequest request) {
     return new RequestSnapshot(
-        request.getCardNumber() == null ? null : cardDataCipher.encrypt(request.getCardNumber()),
-        request.getCvv() == null ? null : cardDataCipher.encrypt(request.getCvv()),
-        lastFourOf(request.getCardNumber()),
-        request.getExpiryMonth() == null ? 0 : request.getExpiryMonth(),
-        request.getExpiryYear() == null ? 0 : request.getExpiryYear(),
-        request.getCurrency() == null ? null : CurrencyNormalizer.normalize(request.getCurrency()),
-        request.getAmount() == null ? 0 : request.getAmount());
-  }
-
-  private int lastFourOf(String cardNumber) {
-    if (cardNumber == null || cardNumber.length() < 4) {
-      return 0;
-    }
-    String lastFour = cardNumber.substring(cardNumber.length() - 4);
-    return lastFour.matches("[0-9]{4}") ? CardNumberMasker.lastFourAsNumber(cardNumber) : 0;
+        cardDataCipher.encrypt(request.getCardNumber()),
+        cardDataCipher.encrypt(request.getCvv()),
+        CardNumberMasker.lastFourAsNumber(request.getCardNumber()),
+        request.getExpiryMonth(),
+        request.getExpiryYear(),
+        CurrencyNormalizer.normalize(request.getCurrency()),
+        request.getAmount());
   }
 
   /** The payment body plus whether it came from a completed prior attempt. */
